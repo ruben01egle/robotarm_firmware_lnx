@@ -15,6 +15,7 @@ public:
     virtual void actuator_to_joint() override;
     virtual void joint_to_actuator() override;
     virtual void joint_to_actuator_friction() override;
+    virtual void joint_to_actuator_effort_limit() override;
 
     virtual bool validate_mode_switch() const override;
     virtual bool perform_mode_switch() override;

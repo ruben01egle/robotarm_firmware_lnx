@@ -30,6 +30,7 @@ struct JointPort
     CommandMode* mode = nullptr;
     ActiveInterfaces* interfaces = nullptr;
     Friction* friction = nullptr;
+    const double* effort_limit = nullptr;
 };
 
 struct ActuatorPort
@@ -41,6 +42,7 @@ struct ActuatorPort
     // corrected/combined actuator-space home command out
     double* home = nullptr;
     Friction* friction = nullptr;
+    double* effort_limit = nullptr;
 };
 
 class Transmission
@@ -56,6 +58,7 @@ public:
     virtual bool validate_mode_switch() const = 0;
     virtual bool perform_mode_switch() = 0;
     virtual void joint_to_actuator_friction() = 0;
+    virtual void joint_to_actuator_effort_limit() = 0;
 
     // reads the raw, uncorrected absolute encoder reading(s)
     // staged in ActuatorPort::home, offset-corrects them using per-joint calibration data

@@ -1,4 +1,5 @@
 import os
+import tempfile
 
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
@@ -7,6 +8,24 @@ from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import Command, FindExecutable, LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
+import yaml
+
+
+def ripple_file():
+    """ripple.yaml in the source tree: the learner writes it back, an installed copy would be overwritten."""
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', 'config', 'ripple', 'ripple.yaml')
+    path = os.path.normpath(path)
+    if not os.path.isfile(path):
+        raise RuntimeError(f'ripple.yaml not found at {path}, build robotarm_bringup with --symlink-install')
+    return path
+
+
+def ripple_state_file(path):
+    """Params file that tells the learner where to write its state, the same file it is loaded from."""
+    f = tempfile.NamedTemporaryFile('w', prefix='ripple_state_', suffix='.yaml', delete=False)
+    yaml.safe_dump({'moteus_hardware_system': {'ros__parameters': {'ripple': {'state_file': path}}}}, f)
+    f.close()
+    return f.name
 
 
 def generate_launch_description():
@@ -15,6 +34,8 @@ def generate_launch_description():
 
     urdf_file = os.path.join(pkg_description, 'urdf', 'robotarm.urdf.xacro')
     controller_config = os.path.join(pkg_bringup, 'config', 'controllers.yaml')
+    ripple_config = ripple_file()
+    ripple_state = ripple_state_file(ripple_config)
 
     use_hardware = LaunchConfiguration('use_hardware')
     tool = LaunchConfiguration('tool')
@@ -47,7 +68,7 @@ def generate_launch_description():
     control_node = Node(
         package='controller_manager',
         executable='ros2_control_node',
-        parameters=[robot_description, controller_config],
+        parameters=[robot_description, controller_config, ripple_config, ripple_state],
         output='both',
     )
 

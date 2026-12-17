@@ -16,6 +16,7 @@
 #include "moteus_interface/Transport.hpp"
 #include "moteus_interface/Transmission.hpp"
 #include "moteus_interface/Friction.hpp"
+#include "moteus_interface/Ripple.hpp"
 
 namespace moteus_interface
 {
@@ -67,6 +68,8 @@ private:
     public:
         std::string name_;
         int can_id_;
+        double gear_ratio_ = 1.0;   // rotor revolutions per output revolution, negative if encoder0 turns opposite
+        double effort_limit_ = 0.0; // Nm, from the joint limits via the transmission
         // Dual-use homing scratch: on_configure() first writes the raw kEncoder1Position
         // reading here for every actuator, then each transmission's home() reads it back
         // (via ActuatorPort::home, which points at this field), offset-corrects/combines
@@ -86,7 +89,9 @@ private:
         
         std::shared_ptr<mjbots::moteus::Controller> controller_;
         Friction friction_;
+        Ripple ripple_;
         
+        double commanded_torque_ = 0;           // including actuator internal compensation (friction + ripple)
         transmission::Handle command_handle_;   // points to actuator_commands_*_[i]
         transmission::Handle state_handle_;     // points to actuator_states_*_[i]
         transmission::Transmission* transmission_ = nullptr;
@@ -172,6 +177,8 @@ private:
     void dump_transport_timing();
     bool check_joint_interface(hardware_interface::ComponentInfo joint);
     bool read_ros_parameters();
+    bool configure_ripple();
+    void save_ripple() const;
 
     template <typename T = double>
     std::optional<T> get_extra_register_value(
@@ -249,7 +256,12 @@ private:
     bool transport_timing_;
 
     bool hw_diagnostics_;
-    
+
+    // ripple.yaml is rewritten with the learned state on deactivate
+    std::string ripple_state_file_;
+    RippleParams ripple_common_;
+    double ripple_max_fraction_ = 0.05;
+
     std::vector<mjbots::moteus::Query::Result> actuator_results_;
     std::vector<mjbots::moteus::CanFdFrame> command_frames_;
     std::vector<mjbots::moteus::CanFdFrame> replies_frames_;

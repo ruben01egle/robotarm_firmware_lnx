@@ -8,8 +8,11 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <ctime>
+#include <fstream>
 #include <numeric>
+#include <sstream>
 #include <optional>
 
 // set via CMake option MOTEUS_TRANSPORT_DEBUG
@@ -37,6 +40,30 @@ constexpr bool kTransportDebug = MOTEUS_TRANSPORT_DEBUG;
 // limit is no longer hit. Mirrors moteus::errc::kLimitMaxVelocity in moteus fw/error.h,
 // which is firmware-only and not part of the client library
 constexpr int8_t kFirstLimitCode = 96;
+
+// yaml float without exponent and always with a decimal point, so ROS never reads it as an integer
+static std::string yaml_double(double x)
+{
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.9f", x);
+    std::string s(buf);
+    while (s.size() > 1 && s.back() == '0' && s[s.size() - 2] != '.') s.pop_back();
+    return s;
+}
+
+// everything the coefficients depend on: a change makes the learned state meaningless
+static std::string ripple_config_hash(const RippleParams& p)
+{
+    std::string key;
+    for (const int r : p.orders) key += std::to_string(r) + ",";
+    char buf[128];
+    std::snprintf(buf, sizeof(buf), "%d;%.9g;%.9g;%.9g", p.hats, p.spread, p.gear_ratio, p.limit);
+    key += buf;
+    uint64_t h = 1469598103934665603ull;    // FNV-1a
+    for (const unsigned char c : key) { h ^= c; h *= 1099511628211ull; }
+    std::snprintf(buf, sizeof(buf), "%016llx", static_cast<unsigned long long>(h));
+    return buf;
+}
 
 
 // Parse static parameters from the URDF here.
@@ -230,9 +257,24 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
                 return hardware_interface::CallbackReturn::ERROR;
             }
 
+            auto param_it_ratio = t_info.parameters.find(act_info.name + ".gear_ratio");
+            double gear_ratio = std::numeric_limits<double>::quiet_NaN();
+            if (param_it_ratio != t_info.parameters.end())
+            {
+                try { gear_ratio = std::stod(param_it_ratio->second); } catch (const std::exception&) {}
+            }
+            if (!(std::isfinite(gear_ratio) && gear_ratio != 0.0))
+            {
+                RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"),
+                    "Actuator %s (transmission %s) needs a non-zero '%s.gear_ratio' parameter!",
+                    act_info.name.c_str(), t_info.name.c_str(), act_info.name.c_str());
+                return hardware_interface::CallbackReturn::ERROR;
+            }
+
             size_t idx = next_actuator_idx++;
             actuators_[idx].name_ = act_info.name;
             actuators_[idx].can_id_ = std::stoi(param_it_can->second);
+            actuators_[idx].gear_ratio_ = gear_ratio;
             actuators_[idx].command_handle_ = transmission::make_handle(actuator_commands_position_, actuator_commands_velocity_, actuator_commands_torque_, idx);
             actuators_[idx].state_handle_= transmission::make_handle(actuator_states_position_, actuator_states_velocity_, actuator_states_torque_, idx);
 
@@ -280,13 +322,15 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
                                         joint.state_handle_,
                                         &joint.cmd_mode_,
                                         &joint.interfaces_,
-                                        &joint.friction_
+                                        &joint.friction_,
+                                        &joint.limits_.max_effort
                                     },
                 transmission::ActuatorPort{actuator.command_handle_,
                                            actuator.state_handle_,
                                            &actuator.cmd_mode_,
                                            &actuator.home_position_,
-                                           &actuator.friction_
+                                           &actuator.friction_,
+                                           &actuator.effort_limit_
                                         },
                 joint.encoder_offset_);
 
@@ -348,25 +392,29 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
                                         joint_1.state_handle_,
                                         &joint_1.cmd_mode_,
                                         &joint_1.interfaces_,
-                                        &joint_1.friction_
+                                        &joint_1.friction_,
+                                        &joint_1.limits_.max_effort
                                     },
                 transmission::JointPort{joint_2.command_handle_,
                                         joint_2.state_handle_,
                                         &joint_2.cmd_mode_,
                                         &joint_2.interfaces_,
-                                        &joint_2.friction_
+                                        &joint_2.friction_,
+                                        &joint_2.limits_.max_effort
                                     },
                 transmission::ActuatorPort{actuator_a.command_handle_,
                                            actuator_a.state_handle_,
                                            &actuator_a.cmd_mode_,
                                            &actuator_a.home_position_,
-                                           &actuator_a.friction_
+                                           &actuator_a.friction_,
+                                           &actuator_a.effort_limit_
                                         },
                 transmission::ActuatorPort{actuator_b.command_handle_,
                                            actuator_b.state_handle_,
                                            &actuator_b.cmd_mode_,
                                            &actuator_b.home_position_,
-                                           &actuator_b.friction_
+                                           &actuator_b.friction_,
+                                           &actuator_b.effort_limit_
                                         },
                 joint_1.encoder_offset_, joint_2.encoder_offset_, joint1_uses_actuator_a);
 
@@ -383,6 +431,7 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
         }
 
         t->joint_to_actuator_friction();
+        t->joint_to_actuator_effort_limit();
         transmissions_.push_back(std::move(t));
     }
 
@@ -652,11 +701,11 @@ hardware_interface::return_type MoteusInterface::read(const rclcpp::Time &/*time
         actuator_states_position_[i] = result.position * 2.0 * M_PI;
         actuator_states_velocity_[i] = result.velocity * 2.0 * M_PI;
         actuator_states_torque_[i]   = result.torque;
+        actuator_states_rotor_position_[i] = get_extra_register_value(result, moteus::Register::kEncoder0Position).value_or(std::numeric_limits<double>::quiet_NaN()) * 2.0 * M_PI;
 
         if (hw_diagnostics_)
         {
             constexpr double nan = std::numeric_limits<double>::quiet_NaN();
-            actuator_states_rotor_position_[i] = get_extra_register_value(result, moteus::Register::kEncoder0Position).value_or(nan) * 2.0 * M_PI;
             actuator_states_pid_p_[i]     = get_extra_register_value(result, moteus::Register::kPositionKp).value_or(nan);
             actuator_states_pid_i_[i]     = get_extra_register_value(result, moteus::Register::kPositionKi).value_or(nan);
             actuator_states_pid_d_[i]     = get_extra_register_value(result, moteus::Register::kPositionKd).value_or(nan);
@@ -666,6 +715,19 @@ hardware_interface::return_type MoteusInterface::read(const rclcpp::Time &/*time
 
     for (const auto& transmission : transmissions_) {
         transmission->actuator_to_joint();
+    }
+
+    for (size_t i = 0; i < actuators_.size(); ++i) {
+        RippleInput input;
+        input.rotor_position = actuator_states_rotor_position_[i];
+        input.effort = *actuators_[i].state_handle_.effort;
+        input.feedforward = actuators_[i].commanded_torque_;
+        input.output_velocity_ref = *actuators_[i].command_handle_.velocity;
+        input.learn = actuators_[i].cmd_mode_ == CommandMode::PVC
+           && actuators_[i].is_updated_
+           && actuators_[i].setpoint_sync_ == Actuator::SetpointSync::VALID
+           && actuator_results_[i].fault == 0;
+        actuators_[i].ripple_.update(input);
     }
 
     // In inactive only read is called -> read needs query new data
@@ -733,6 +795,7 @@ hardware_interface::CallbackReturn MoteusInterface::on_configure(const rclcpp_li
     RCLCPP_INFO(rclcpp::get_logger("MoteusInterface"), "Configuring moteus interface...");
 
     if (!read_ros_parameters()) { return hardware_interface::CallbackReturn::ERROR; }
+    if (!configure_ripple()) { return hardware_interface::CallbackReturn::ERROR; }
 
     try {
         using namespace mjbots;
@@ -785,12 +848,16 @@ hardware_interface::CallbackReturn MoteusInterface::on_configure(const rclcpp_li
         read_format.aux1_pwm_input_duty_cycle = moteus::Resolution::kIgnore;
         read_format.aux2_pwm_input_period_us = moteus::Resolution::kIgnore;
         read_format.aux2_pwm_input_duty_cycle = moteus::Resolution::kIgnore;
+        moteus::Query::ItemFormat encoder0;                 // extra field for secondary encoder
+        encoder0.register_number = moteus::Register::kEncoder0Position;
+        encoder0.resolution = moteus::Resolution::kInt16;
+        read_format.extra[0] = encoder0;
 
         moteus::Query::Format read_override = read_format;
         moteus::Query::ItemFormat encoder1;                 // extra field for secondary encoder
         encoder1.register_number = moteus::Register::kEncoder1Position;
-        encoder1.resolution = moteus::Resolution::kFloat;
-        read_override.extra[0] = encoder1;
+        encoder1.resolution = moteus::Resolution::kInt16;
+        read_override.extra[1] = encoder1;
 
         // cyclic query with hw_diagnostics: rotor angle and the drive's position loop terms.
         // Extras must be in ascending register order (the library encodes them as one range)
@@ -800,7 +867,6 @@ hardware_interface::CallbackReturn MoteusInterface::on_configure(const rclcpp_li
             moteus::Register::kPositionKi,
             moteus::Register::kPositionKd,
             moteus::Register::kPositionFeedforward,
-            moteus::Register::kEncoder0Position,
         };
         for (size_t j = 0; j < std::size(diagnostic_registers); ++j)
         {
@@ -960,6 +1026,7 @@ hardware_interface::CallbackReturn MoteusInterface::on_deactivate(const rclcpp_l
 
     is_active_ = false;
     dump_transport_timing();
+    save_ripple();
 
     return hardware_interface::CallbackReturn::SUCCESS;
 }
@@ -1141,6 +1208,13 @@ bool MoteusInterface::make_cyclic_commands()
 
             // friction compensation
             cmd.feedforward_torque += actuator.friction_.compensate(cmd.velocity * (2.0 * M_PI));
+            // ripple compensation
+            cmd.feedforward_torque += actuator.ripple_.compensate(
+                            actuator_states_rotor_position_[i],
+                            *actuator.state_handle_.velocity,
+                            actuator.ripple_.load());
+
+            actuator.commanded_torque_ = cmd.feedforward_torque;
 
             command_frames_[send_idx] = actuator.controller_->MakePosition(cmd);
         }
@@ -1172,6 +1246,13 @@ bool MoteusInterface::make_cyclic_commands()
             // friction compensation
             double friction_velocity = actuator_commands_velocity_[i];
             cmd.feedforward_torque += actuator.friction_.compensate(friction_velocity);
+            // ripple compensation
+            cmd.feedforward_torque += actuator.ripple_.compensate(
+                            actuator_states_rotor_position_[i],
+                            *actuator.state_handle_.velocity,
+                            actuator.ripple_.load());
+                            
+            actuator.commanded_torque_ = cmd.feedforward_torque;
 
             cmd.kp_scale = 0;
             cmd.kd_scale = 0;
@@ -1191,6 +1272,7 @@ bool MoteusInterface::make_cyclic_commands()
             }
             cmd.velocity = 0;
             cmd.feedforward_torque = 0;
+            actuator.commanded_torque_ = cmd.feedforward_torque;
 
             command_frames_[send_idx] = actuator.controller_->MakePosition(cmd);
         }
@@ -1363,6 +1445,188 @@ bool MoteusInterface::read_ros_parameters()
     RCLCPP_INFO(get_logger(), "Transport Timing: %s", transport_timing_ ? "true" : "false");
 
     return true;
+}
+
+bool MoteusInterface::configure_ripple()
+{
+    auto node = get_node();
+    if (!node)
+    {
+        RCLCPP_ERROR(get_logger(), "Framework-managed node not available");
+        return false;
+    }
+    const auto& overrides = node->get_node_parameters_interface()->get_parameter_overrides();
+    auto present = [&](const std::string& name) { return node->has_parameter(name) || overrides.count(name) > 0; };
+    auto declare_or_get = [&node](const std::string& name, auto default_value)
+    {
+        if (!node->has_parameter(name))
+        {
+            return node->declare_parameter(name, default_value);
+        }
+        return node->get_parameter(name).get_value<decltype(default_value)>();
+    };
+
+    try
+    {
+        RippleParams common;
+        common.sample_time = info_.rw_rate > 0 ? 1.0 / info_.rw_rate : 0.0;
+        common.learning_enabled = declare_or_get("ripple.learning_enabled", true);
+        common.hats = static_cast<int>(declare_or_get("ripple.hats", int64_t{15}));
+        common.spread = declare_or_get("ripple.spread", 3.0);
+        common.time_constant = declare_or_get("ripple.time_constant", 30.0);
+        common.bias_time_constant = declare_or_get("ripple.bias_time_constant", 0.5);
+        common.load_cutoff = declare_or_get("ripple.load_cutoff", 0.5);
+        common.f_lo = declare_or_get("ripple.f_lo", 1.0);
+        common.f_fade_start = declare_or_get("ripple.f_fade_start", 25.0);
+        common.f_fade_end = declare_or_get("ripple.f_fade_end", 50.0);
+        common.lead_time = declare_or_get("ripple.lead_time", 0.0);
+        const double max_fraction = declare_or_get("ripple.max_fraction", 0.05);
+        ripple_common_ = common;
+        ripple_max_fraction_ = max_fraction;
+        ripple_state_file_ = declare_or_get("ripple.state_file", std::string{});
+        if (ripple_state_file_.empty())
+        {
+            RCLCPP_WARN(get_logger(), "No 'ripple.state_file': the learned ripple state is not saved");
+        }
+
+        for (auto& a : actuators_)
+        {
+            const std::string prefix = "ripple." + a.name_ + ".";
+            // an actuator without orders gets no ripple compensation
+            if (!present(prefix + "orders"))
+            {
+                RCLCPP_INFO(get_logger(), "Actuator %s: no ripple compensation", a.name_.c_str());
+                a.ripple_ = Ripple();
+                continue;
+            }
+
+            const int64_t can_id = declare_or_get(prefix + "can_id", int64_t{a.can_id_});
+            if (can_id != a.can_id_)
+            {
+                RCLCPP_ERROR(get_logger(), "Actuator %s: ripple state is for CAN-ID %ld, actuator has %d",
+                    a.name_.c_str(), static_cast<long>(can_id), a.can_id_);
+                return false;
+            }
+
+            RippleParams p = common;
+            for (const int64_t r : declare_or_get(prefix + "orders", std::vector<int64_t>{}))
+            {
+                p.orders.push_back(static_cast<int>(r));
+            }
+            p.f_hi = declare_or_get(prefix + "f_hi", 10.0);
+            p.gear_ratio = a.gear_ratio_;
+            p.limit = a.effort_limit_;
+            p.max = max_fraction * a.effort_limit_;
+            if (present(prefix + "coefficients"))
+            {
+                p.coefficients = declare_or_get(prefix + "coefficients", std::vector<double>{});
+            }
+            p.learned_time = declare_or_get(prefix + "learned_time", 0.0);
+            const std::string hash = declare_or_get(prefix + "config_hash", std::string{});
+            if (!hash.empty() && hash != ripple_config_hash(p))
+            {
+                RCLCPP_WARN(get_logger(), "Actuator %s: ripple structure changed since the state was saved, starting from zero",
+                    a.name_.c_str());
+                p.coefficients.clear();
+                p.learned_time = 0.0;
+            }
+
+            if (!(max_fraction >= 0.0 && max_fraction <= 1.0) || !a.ripple_.configure(p))
+            {
+                RCLCPP_ERROR(get_logger(),
+                    "Actuator %s: invalid ripple parameters (sample time %f s, %zu orders, %zu coefficients, "
+                    "expected 0 or hats * 2 * orders)",
+                    a.name_.c_str(), p.sample_time, p.orders.size(), p.coefficients.size());
+                return false;
+            }
+            RCLCPP_INFO(get_logger(),
+                "Actuator %s ripple: %zu orders, gear ratio %.3f, load grid +-%.2f Nm, max %.3f Nm, learned %.0f s%s",
+                a.name_.c_str(), p.orders.size(), p.gear_ratio, p.limit, p.max, p.learned_time,
+                p.learning_enabled ? "" : ", learning off");
+        }
+    }
+    catch (const std::exception& e)
+    {
+        RCLCPP_ERROR(get_logger(), "Error reading ripple parameters: %s", e.what());
+        return false;
+    }
+    return true;
+}
+
+void MoteusInterface::save_ripple() const
+{
+    if (ripple_state_file_.empty()) return;
+
+    bool learned = false;
+    for (const auto& a : actuators_)
+    {
+        if (!a.ripple_.params().orders.empty() && a.ripple_.learned_time() != a.ripple_.params().learned_time) learned = true;
+    }
+    if (!learned) return;
+
+    const RippleParams& c = ripple_common_;
+    std::ostringstream out;
+    out << "# Ripple learner of moteus_interface: structure and learned state. Not installed, loaded and written back from the\n"
+        << "# source tree by robotarm.launch.py (ripple.state_file). Commit it after a good session.\n"
+        << get_node()->get_name() << ":\n"
+        << "  ros__parameters:\n"
+        << "    ripple:\n"
+        << "      learning_enabled: " << (c.learning_enabled ? "true" : "false") << "\n"
+        << "      hats: " << c.hats << "\n"
+        << "      spread: " << yaml_double(c.spread) << "\n"
+        << "      time_constant: " << yaml_double(c.time_constant) << "  # s of learning time\n"
+        << "      bias_time_constant: " << yaml_double(c.bias_time_constant) << "  # s, tracker of the slow, non-periodic part of the error\n"
+        << "      f_lo: " << yaml_double(c.f_lo) << "  # Hz\n"
+        << "      load_cutoff: " << yaml_double(c.load_cutoff) << "  # Hz, 2nd order low pass of the effort for the load table\n"
+        << "      f_fade_start: " << yaml_double(c.f_fade_start) << "  # Hz ripple frequency, compensation faded out from here\n"
+        << "      f_fade_end: " << yaml_double(c.f_fade_end) << "  # Hz, fully off\n"
+        << "      max_fraction: " << yaml_double(ripple_max_fraction_) << "  # clamp of the compensation, fraction of the actuator effort limit\n"
+        << "      lead_time: " << yaml_double(c.lead_time) << "  # s, rotor angle lead for the command delay\n"
+        << "\n"
+        << "      # per actuator: can_id is a check, not a key. coefficients/learned_time/config_hash are written by the learner\n";
+
+    for (const auto& a : actuators_)
+    {
+        const RippleParams& p = a.ripple_.params();
+        if (p.orders.empty()) continue;
+        out << "      " << a.name_ << ":\n"
+            << "        can_id: " << a.can_id_ << "\n"
+            << "        orders: [";
+        for (size_t k = 0; k < p.orders.size(); ++k) out << (k ? ", " : "") << p.orders[k];
+        out << "]\n"
+            << "        f_hi: " << yaml_double(p.f_hi) << "\n"
+            << "        config_hash: \"" << ripple_config_hash(p) << "\"\n"
+            << "        learned_time: " << yaml_double(a.ripple_.learned_time()) << "\n"
+            << "        coefficients: [  # [hat][order][sin, cos], Nm\n";
+        const auto& theta = a.ripple_.coefficients();
+        const size_t row = 2 * p.orders.size();
+        for (size_t i = 0; i < theta.size(); ++i)
+        {
+            out << (i % row == 0 ? "          " : " ") << yaml_double(theta[i])
+                << (i + 1 == theta.size() ? "]\n" : (i % row == row - 1 ? ",\n" : ","));
+        }
+    }
+
+    // atomic: a crash while writing never leaves a half written file
+    const std::string tmp = ripple_state_file_ + ".tmp";
+    {
+        std::ofstream f(tmp, std::ios::trunc);
+        f << out.str();
+        f.close();
+        if (!f)
+        {
+            RCLCPP_ERROR(get_logger(), "Could not write the ripple state to %s", tmp.c_str());
+            std::remove(tmp.c_str());
+            return;
+        }
+    }
+    if (std::rename(tmp.c_str(), ripple_state_file_.c_str()) != 0)
+    {
+        RCLCPP_ERROR(get_logger(), "Could not replace %s with the new ripple state", ripple_state_file_.c_str());
+        std::remove(tmp.c_str());
+        return;
+    }
+    RCLCPP_INFO(get_logger(), "Saved the ripple state to %s", ripple_state_file_.c_str());
 }
 
 }

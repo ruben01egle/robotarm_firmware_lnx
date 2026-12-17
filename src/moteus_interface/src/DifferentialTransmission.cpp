@@ -63,6 +63,14 @@ void moteus_interface::transmission::DifferentialTransmission::joint_to_actuator
     actuator_b_.friction->configure(a);
 }
 
+void moteus_interface::transmission::DifferentialTransmission::joint_to_actuator_effort_limit()
+{
+    // maps like the effort command
+    const double limit = (*joint1_.effort_limit + *joint2_.effort_limit) / 2.0;
+    *actuator_a_.effort_limit = limit;
+    *actuator_b_.effort_limit = limit;
+}
+
 bool moteus_interface::transmission::DifferentialTransmission::validate_mode_switch() const
 {
     return joint1_.interfaces->valid() && joint2_.interfaces->valid() &&

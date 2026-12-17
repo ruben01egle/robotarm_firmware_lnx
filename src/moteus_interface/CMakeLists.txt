@@ -36,6 +36,7 @@ add_library(${PROJECT_NAME} SHARED
   src/IdentityTransmission.cpp
   src/DifferentialTransmission.cpp
   src/Friction.cpp
+  src/Ripple.cpp
 )
 
 # verbose per-cycle transport diagnostics (raw fdcanusb lines on every failed cycle)
@@ -107,6 +108,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_friction test/test_friction.cpp)
   target_link_libraries(test_friction ${PROJECT_NAME})
+
+  ament_add_gtest(test_ripple test/test_ripple.cpp)
+  target_link_libraries(test_ripple ${PROJECT_NAME})
 endif()
 
 ament_package()
