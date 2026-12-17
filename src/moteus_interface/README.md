@@ -17,6 +17,7 @@ A [ros2_control](https://control.ros.org/) `SystemInterface` hardware plugin for
   - [The read/write cycle](#the-readwrite-cycle)
   - [Execution modes: strict_sequential vs. pipelined](#execution-modes-strict_sequential-vs-pipelined)
   - [Reply-latency jitter and the effective frequency ceiling](#reply-latency-jitter-and-the-effective-frequency-ceiling)
+  - [Friction compensation](#friction-compensation)
   - [Watchdog and fault handling](#watchdog-and-fault-handling)
   - [Non-standard secondary-encoder homing](#non-standard-secondary-encoder-homing)
 - [Custom Transport Layer (Experimental)](#custom-transport-layer-experimental)
@@ -26,7 +27,7 @@ A [ros2_control](https://control.ros.org/) `SystemInterface` hardware plugin for
 
 ## Overview
 
-`moteus_interface` is a `hardware_interface::SystemInterface` plugin that lets [ros2_control](https://control.ros.org/) drive one or more [mjbots moteus](https://github.com/mjbots/moteus) brushless controllers as regular joints, exposing `position`/`velocity`/`torque_ff`/`effort` command interfaces and `position`/`velocity`/`effort` state interfaces per joint.
+`moteus_interface` is a `hardware_interface::SystemInterface` plugin that lets [ros2_control](https://control.ros.org/) drive one or more [mjbots moteus](https://github.com/mjbots/moteus) brushless controllers as regular joints, exposing `position`/`velocity`/`torque_ff`/`effort`/`friction_velocity` command interfaces and `position`/`velocity`/`effort` state interfaces per joint.
 
 It exists because there is no official or widely-adopted ros2_control hardware interface for moteus controllers. This package was built to drive a multi-axis robot arm, using moteus's own C++ client library (`mjbots/moteus`) for constructing and parsing the moteus register-protocol frames, paired with a **from-scratch transport layer** written specifically for this project (see [Custom Transport Layer](#custom-transport-layer-experimental)).
 
@@ -45,10 +46,11 @@ Treat this as a working reference implementation to build on or adapt, not a pol
 ## Features
 
 - Implements `hardware_interface::SystemInterface` and is exported as the pluginlib plugin `moteus_interface/MoteusInterface`.
-- Per-joint `position` + `velocity` + `torque_ff` + `effort` command interfaces and `position` + `velocity` + `effort` state interfaces (exactly these, in this order, are required on every joint).
+- Per-joint `position` + `velocity` + `torque_ff` + `effort` + `friction_velocity` command interfaces and `position` + `velocity` + `effort` state interfaces (exactly these, in this order, are required on every joint).
 - Two selectable execution modes trading off latency vs. determinism: `strict_sequential` (blocking write+read each cycle) and `pipelined` (fire-and-forget write, read back on the next cycle).
-- Command interfaces split into two mutually exclusive **groups** that select the control mode per joint: the position/velocity group (`position`, `velocity`, `torque_ff` → position-velocity control) and the torque group (`effort` → pure torque control with the position-mode PD gains zeroed). Claims that mix both groups on a joint, or that differ between the two joints of a differential transmission, are rejected at controller-switch time — see [Command interface groups and mode switching](#command-interface-groups-and-mode-switching).
+- Command interfaces split into two mutually exclusive **groups** that select the control mode per joint: the position/velocity group (`position`, `velocity`, `torque_ff` → position-velocity control) and the torque group (`effort`, optionally with `friction_velocity` → pure torque control with the position-mode PD gains zeroed). Claims that mix both groups on a joint, or that differ between the two joints of a differential transmission, are rejected at controller-switch time — see [Command interface groups and mode switching](#command-interface-groups-and-mode-switching).
 - `torque_ff` is clamped to the joint's URDF effort limit by the interface itself, since the controller_manager's joint limiter doesn't know about custom interfaces.
+- Per-actuator Coulomb + viscous friction compensation from the joints' URDF `<dynamics>`, converted to actuator space by the transmission and added to the torque sent to the drive — see [Friction compensation](#friction-compensation).
 - A software communication watchdog per actuator (consecutive-failure counter + exponential moving-average failure rate) that catches missed/degraded replies at the ros2_control level.
 - Optional per-cycle transport timing instrumentation (`TransportTiming`) that can be dumped to CSV for offline latency analysis.
 - Optional per-actuator diagnostic state interfaces (`hw_diagnostics`): rotor angle and the drive's position loop terms, e.g. for system identification.
@@ -98,7 +100,7 @@ Building `moteus_interface` alone will transitively fetch and build the vendored
 
 ## Usage
 
-Declare the hardware plugin inside a `<ros2_control>` tag in your URDF/xacro. Each joint needs exactly four command interfaces (`position`, `velocity`, `torque_ff`, `effort`, in this order) and three state interfaces (`position`, `velocity`, `effort`), plus the `encoder_offset` parameter and a positive `effort` limit on the joint's URDF `<limit>` tag (used to clamp `torque_ff`); each joint is paired with one (or, for a differential joint pair, two) actuator(s) via a `<transmission>`, which is where `can_id` is declared per actuator (and, for a `differential` transmission, `joint1_encoder_actuator`/`joint2_encoder_actuator` — see [Configuration Reference](#configuration-reference)):
+Declare the hardware plugin inside a `<ros2_control>` tag in your URDF/xacro. Each joint needs exactly five command interfaces (`position`, `velocity`, `torque_ff`, `effort`, `friction_velocity`, in this order) and three state interfaces (`position`, `velocity`, `effort`), plus the `encoder_offset` parameter and a positive `effort` limit on the joint's URDF `<limit>` tag (used to clamp `torque_ff`); each joint is paired with one (or, for a differential joint pair, two) actuator(s) via a `<transmission>`, which is where `can_id` is declared per actuator (and, for a `differential` transmission, `joint1_encoder_actuator`/`joint2_encoder_actuator` — see [Configuration Reference](#configuration-reference)):
 
 ```xml
 <?xml version="1.0"?>
@@ -109,6 +111,9 @@ Declare the hardware plugin inside a `<ros2_control>` tag in your URDF/xacro. Ea
       <hardware>
         <xacro:if value="${use_hardware}">
           <plugin>moteus_interface/MoteusInterface</plugin>
+          <!-- only needed if a joint has friction in its <dynamics> -->
+          <param name="friction_smoothing_velocity">0.02</param>
+          <param name="friction_max_fraction">0.1</param>
         </xacro:if>
         <xacro:unless value="${use_hardware}">
           <plugin>mock_components/GenericSystem</plugin>
@@ -121,6 +126,7 @@ Declare the hardware plugin inside a `<ros2_control>` tag in your URDF/xacro. Ea
         <command_interface name="velocity"/>
         <command_interface name="torque_ff"/>
         <command_interface name="effort"/>
+        <command_interface name="friction_velocity"/>
         <state_interface name="position"/>
         <state_interface name="velocity"/>
         <state_interface name="effort"/>
@@ -140,7 +146,7 @@ Declare the hardware plugin inside a `<ros2_control>` tag in your URDF/xacro. Ea
 </robot>
 ```
 
-The kinematic URDF joint with the same name must also declare a positive effort limit, e.g. `<limit lower="-3.0" upper="3.0" effort="2.0" velocity="1.0"/>`; `on_init()` fails without it.
+The kinematic URDF joint with the same name must also declare a positive effort limit, e.g. `<limit lower="-3.0" upper="3.0" effort="2.0" velocity="1.0"/>`; `on_init()` fails without it. Its optional `<dynamics damping="..." friction="..."/>` enables the [friction compensation](#friction-compensation) for that joint.
 
 Pairing `<xacro:if value="${use_hardware}">` with a `mock_components/GenericSystem` fallback (as shown above) lets you develop/test against simulated joints without real hardware attached, and switch to real hardware with a single xacro argument.
 
@@ -205,9 +211,11 @@ Read in `on_init()`; the hardware component fails to initialize (`CallbackReturn
 
 | Name | Type | Default | Required | Meaning |
 |---|---|---|:---:|---|
-| `<limit effort="...">` | double (Nm) | — | **Yes** | Must be `> 0`. `torque_ff` commands are clamped to `[-effort, effort]` by the interface itself, because the controller_manager's joint limiter only handles the standard interfaces and doesn't know about `torque_ff`. The `effort` interface (torque group) is not clamped here. |
+| `<limit effort="...">` | double (Nm) | — | **Yes** | Must be `> 0`. `torque_ff` commands are clamped to `[-effort, effort]` by the interface itself, because the controller_manager's joint limiter only handles the standard interfaces and doesn't know about `torque_ff`. The `effort` interface (torque group) is not clamped here. Also scales the friction compensation clamp (`friction_max_fraction`). |
+| `<dynamics friction="...">` | double (Nm) | `0` | No | Coulomb friction of the joint, as measured by moving this joint alone. Must be `>= 0`. |
+| `<dynamics damping="...">` | double (Nm·s/rad) | `0` | No | Viscous friction of the joint, as measured by moving this joint alone. Must be `>= 0`. |
 
-Taken from the kinematic URDF `<joint>` (parsed by `hardware_interface` into `info_.limits`), not from the `<ros2_control>` block. Read in `on_init()`; the hardware component fails to initialize if any joint has no positive effort limit.
+Taken from the kinematic URDF `<joint>`, not from the `<ros2_control>` block: the limits as parsed by `hardware_interface` into `info_.limits`, `<dynamics>` parsed with urdfdom from the full URDF. Read in `on_init()`; the hardware component fails to initialize if any joint has no positive effort limit or a negative friction value.
 
 ### Per-actuator URDF/xacro `<transmission>` `<param>`s
 
@@ -225,6 +233,15 @@ Read in `on_init()` from each `<transmission>`'s parameters, one per `<actuator>
 | `joint2_encoder_actuator` | string | — | **Yes** (differential only) | Names which of this transmission's two `<actuator>`s the second joint's dedicated absolute secondary encoder is physically wired through. Must name the transmission's *other* actuator from `joint1_encoder_actuator`. |
 
 Only relevant for a `differential` transmission, where either joint's dedicated encoder could physically be wired to either actuator's board and the mapping can't be derived structurally. An `identity` transmission has exactly one joint and one actuator, so there's nothing to disambiguate and no param is needed. Read in `on_init()` from the `<transmission>`'s own parameters (not from either `<joint>`); the hardware component fails to initialize if either is missing on a `differential` transmission, or if together they don't name that transmission's two actuators one each.
+
+### Hardware URDF/xacro `<param>`s (`<hardware>` block)
+
+| Name | Type | Default | Required | Meaning |
+|---|---|---|:---:|---|
+| `friction_smoothing_velocity` | double (rad/s) | — | Only if a joint has friction | `v_s` of the friction compensation's `tanh(v / v_s)`, smooths the Coulomb sign change around zero velocity. Must be `> 0`. One value for all actuators. |
+| `friction_max_fraction` | double | — | Only if a joint has friction | Clamp of the friction compensation as a fraction of the effort limit, in `[0, 1]`; `0` turns the compensation off. Converted to actuator space like a torque (see [Friction compensation](#friction-compensation)). |
+
+Read in `on_init()`. Both are only required once a joint declares a non-zero `<dynamics>`; if present, they are validated either way.
 
 ### Node ROS parameters (declared in `on_init()` / `on_configure()`)
 
@@ -255,7 +272,7 @@ With `hw_diagnostics: true`, every **actuator** (not joint) exports five extra s
 
 They are read as `int16` extra registers on every cycle's query (in ascending register order, which the moteus library requires) and are `NaN` if a register is missing from a reply. They are not part of the URDF, so `JointState` ignores them; they only show up in `dynamic_joint_states` of a broadcaster without an interface filter. The extra registers make every reply frame larger, so leave this off in normal operation.
 
-> Only `can_id`, `encoder_offset`, the URDF joint effort limit, and (for `differential` transmissions) `joint1_encoder_actuator`/`joint2_encoder_actuator` are verified as strictly required — everything else has a code-level default. All defaults above are taken directly from `MoteusInterface::on_init()` (`hw_diagnostics`), `MoteusInterface::read_ros_parameters()` and `TransportUSB::declare_and_read_parameters()`.
+> Only `can_id`, `encoder_offset`, the URDF joint effort limit, (for `differential` transmissions) `joint1_encoder_actuator`/`joint2_encoder_actuator`, and (once a joint has friction) `friction_smoothing_velocity`/`friction_max_fraction` are verified as strictly required — everything else has a code-level default. All defaults above are taken directly from `MoteusInterface::on_init()` (`hw_diagnostics`), `MoteusInterface::read_ros_parameters()` and `TransportUSB::declare_and_read_parameters()`.
 
 ## Behavior / How It Works
 
@@ -274,24 +291,26 @@ If anything in this sequence throws or fails, `on_configure()` returns `Callback
 
 ### Command interface groups and mode switching
 
-The four command interfaces of a joint are split into two groups. Which group a joint's claimed interfaces belong to decides its control mode (`CommandMode`, see `CommandMode.hpp`):
+The five command interfaces of a joint are split into two groups. Which group a joint's claimed interfaces belong to decides its control mode (`CommandMode`, see `CommandMode.hpp`):
 
 | Group | Interfaces | Mode | Sent to moteus |
 |---|---|---|---|
 | position/velocity | any of `position`, `velocity`, `torque_ff` | `PVC` | `PositionMode::Command` with position, velocity and feedforward torque; the controller's own PD gains stay active |
-| torque | `effort` | `TC` | `PositionMode::Command` with position/velocity ignored and `kp_scale`/`kd_scale`/`ilimit_scale` forced to `0`, so only the feedforward torque drives the motor |
+| torque | `effort`, optionally `friction_velocity` | `TC` | `PositionMode::Command` with position/velocity ignored and `kp_scale`/`kd_scale`/`ilimit_scale` forced to `0`, so only the feedforward torque drives the motor |
 | — | nothing claimed | `IDLE` | `PositionMode::Command` with `NaN` position, `0` velocity, `0` torque, i.e. hold the drive's current internal set point (resynced to the measured position on entry, see below) |
 
 The groups are mutually exclusive per joint: a controller can claim any subset of one group (e.g. only `position`, or `position` + `torque_ff` for gravity-compensated position control), but a joint never has interfaces from both groups claimed at the same time. This is what makes torque-only control safe to rely on. ros2_control only prevents two controllers from claiming the *same* interface; without the groups, a second controller could claim `position` on a joint while a torque controller holds `effort`, and the drive would suddenly switch from zero-gain torque control to stiff position control under the torque controller's feet. With the groups, once a controller has claimed `effort` on a joint, any claim on that joint's `position`/`velocity`/`torque_ff` is rejected, so the torque controller is guaranteed that the drive stays in torque-only mode for as long as it holds the claim. That's also why the feedforward torque of the position/velocity group is a separate `torque_ff` interface instead of reusing `effort`.
 
+`friction_velocity` never commands motion: it only tells the [friction compensation](#friction-compensation) which velocity a torque controller intends. It is therefore only valid together with `effort`; claimed alone it would put the joint into `TC` with no torque at all, and is rejected.
+
 Switching goes through the two ros2_control hooks:
 
 1. **`prepare_command_mode_switch()`** (validation only). For every joint touched by the request, it snapshots the currently claimed interfaces, applies the requested start/stop interfaces to them, and asks the joint's transmission `validate_mode_switch()`:
-   - `identity`: the joint's resulting claims must not mix groups.
+   - `identity`: the joint's resulting claims must not mix groups, and `friction_velocity` needs `effort`.
    - `differential`: both joints must not mix groups **and** must claim the exact same set of interfaces, since each actuator's command is a combination of both joints and the two actuators can't run in different modes.
 
    The snapshots are always restored afterwards, whether the check passed or not. If any transmission says no, the whole switch is rejected (`return_type::ERROR`) and every joint of that transmission is logged with its requested interface set and the reason (mixed groups, or differing claims within the transmission). Interfaces belonging to other hardware components are ignored.
-2. **`perform_command_mode_switch()`** (commit). Applies the start/stop interfaces for real, resets the command value of every newly claimed interface to a safe default (`NaN` position, `0` velocity/`torque_ff`/`effort`) so a stale value from a previous controller is never sent, derives each joint's `CommandMode` from its claims, and then lets every transmission copy the joint modes onto its actuators (`perform_mode_switch()`). The modes are applied per actuator from then on. `perform_mode_switch()` returns whether any of its actuators changed mode; all actuators of such a transmission are flagged for a setpoint resync.
+2. **`perform_command_mode_switch()`** (commit). Applies the start/stop interfaces for real, resets the command value of every newly claimed interface to a safe default (`NaN` position, `0` velocity/`torque_ff`/`effort`/`friction_velocity`) so a stale value from a previous controller is never sent, derives each joint's `CommandMode` from its claims, and then lets every transmission copy the joint modes onto its actuators (`perform_mode_switch()`). The modes are applied per actuator from then on. `perform_mode_switch()` returns whether any of its actuators changed mode; all actuators of such a transmission are flagged for a setpoint resync.
 
 #### Setpoint resync after a mode change
 
@@ -301,7 +320,7 @@ To prevent this, the first `PVC` or `IDLE` frame after an actuator's mode change
 
 moteus only takes over a commanded position directly when neither a velocity nor an acceleration limit is active. With a limit set (including the drive defaults), the position becomes a trajectory target that starts at the stale set point, and the spike happens anyway. That's why both default limits must be `nan` ([Required drive configuration](#required-drive-configuration)).
 
-Example: with the differential wrist joints `axis5`/`axis6`, a controller claiming `axis5/position` and `axis6/position` is accepted; one claiming only `axis5/position`, or `axis5/position` + `axis6/effort`, is rejected. On an `identity` joint, claiming `axis1/position` + `axis1/effort` is rejected, `axis1/position` + `axis1/torque_ff` is fine.
+Example: with the differential wrist joints `axis5`/`axis6`, a controller claiming `axis5/position` and `axis6/position` is accepted; one claiming only `axis5/position`, or `axis5/position` + `axis6/effort`, is rejected. On an `identity` joint, claiming `axis1/position` + `axis1/effort` is rejected, `axis1/position` + `axis1/torque_ff` is fine. `axis1/effort` + `axis1/friction_velocity` is fine, `axis1/friction_velocity` alone is rejected.
 
 ### The read/write cycle
 
@@ -310,10 +329,10 @@ Every cycle, `make_cyclic_commands()`:
 - Rotates a per-cycle `send_order_` array by one position, so the order in which actuators' frames are placed in the outgoing buffer shifts every cycle rather than always sending the same actuator first — this exists specifically to spread out reply-timeout risk evenly across actuators; see [Reply-latency jitter and the effective frequency ceiling](#reply-latency-jitter-and-the-effective-frequency-ceiling).
 - Maps the claimed command interfaces to joint-space physical commands depending on the joint's mode (`joint_interface_to_joint_physical()`):
   - **`PVC`**: `position`, `velocity` and `torque_ff` are passed through; any of them that isn't claimed falls back to its neutral value (`NaN` position, `0` velocity, `0` torque). `torque_ff` is clamped to the URDF effort limit.
-  - **`TC`**: position `NaN`, velocity `0`, torque taken from `effort`.
+  - **`TC`**: position `NaN`, velocity taken from `friction_velocity` (`0` if not claimed or `NaN`), torque taken from `effort`. The velocity is not sent in `TC`, it only feeds the friction compensation.
   - **`IDLE`**: position `NaN`, velocity `0`, torque `0`.
-- Runs each transmission's `joint_to_actuator()` to get actuator-space commands.
-- Builds one frame per actuator according to that actuator's mode (see the table above). An actuator flagged for a [setpoint resync](#setpoint-resync-after-a-mode-change) gets its measured position instead of the commanded one in its next `PVC`/`IDLE` frame. `NaN` velocity/torque values are replaced by `0`, and position and velocity are converted from radians / rad·s⁻¹ to the motor revolutions / rev·s⁻¹ units moteus expects (`value / 2π`).
+- Runs each transmission's `joint_to_actuator()` to get actuator-space commands. The transmissions only convert these physical values; which interface filled them and what is sent is decided by the mode.
+- Builds one frame per actuator according to that actuator's mode (see the table above). An actuator flagged for a [setpoint resync](#setpoint-resync-after-a-mode-change) gets its measured position instead of the commanded one in its next `PVC`/`IDLE` frame. `NaN` velocity/torque values are replaced by `0`, the [friction compensation](#friction-compensation) for the actuator's commanded velocity is added to the torque in `PVC` and `TC`, and position and velocity are converted from radians / rad·s⁻¹ to the motor revolutions / rev·s⁻¹ units moteus expects (`value / 2π`).
 
 **strict_sequential**: `write()` builds commands and performs a single blocking `transport_->cycle()` (write, then block for replies up to `timeout_transport_us`); `read()` then just parses whatever `cycle()` already collected.
 
@@ -341,6 +360,39 @@ On a multi-joint bus, whichever joint's command is sent **last** in a given cycl
 This is also why the software watchdog below tolerates a short run of misses rather than failing on the very first one: an isolated single-cycle miss caused by this kind of scheduling jitter on the controller side is expected and not itself a sign of a real communication problem — only a sustained or repeated pattern of it is.
 
 **Practical implication:** today, the effective frequency ceiling for a given setup is generally set by the moteus controllers' own reply-latency jitter under their control-loop interrupt load, not by this package's transport layer. Pushing `update_rate` and/or tightening `timeout_transport_us` too close to a controller's typical reply time makes these jitter-driven dropouts increasingly frequent. One way to claw back CPU headroom on the controller side is to lower the moteus PWM frequency (which is also its control-loop frequency) — fewer interrupts per second leaves more CPU time free to service CAN traffic promptly, at the cost of that controller's own control-loop bandwidth.
+
+### Friction compensation
+
+The interface adds a friction compensation torque per actuator to the torque it sends, so the controllers above only deal with the rigid body dynamics:
+
+```
+tau_friction = clamp(coulomb · tanh(v / v_s) + viscous · v, ±max)
+```
+
+**Where the values come from.** Friction is declared per joint with the standard URDF `<dynamics friction="..." damping="..."/>`, as identified by moving each joint alone. `on_init()` turns it into a `Friction` per joint (`v_s = friction_smoothing_velocity`, `max = friction_max_fraction · effort limit`), and each transmission converts it to its actuators once (`joint_to_actuator_friction()`):
+
+| Transmission | coulomb, viscous | max |
+|---|---|---|
+| `identity` | copied | copied |
+| `differential` | `(joint1 + joint2) / 4` on both actuators | `(joint1 + joint2) / 2` |
+
+The differential split assumes two equal motors: moving one joint alone turns both actuators, and the joint feels the sum of both (`tau_joint1 = tau_a + tau_b`), so each actuator carries half of a joint's friction; the two joints give two estimates of that half, which are averaged. The clamp is a torque limit and maps like the effort command, `tau_a = (tau_1 + tau_2) / 2`. Compensating per actuator keeps combined wrist moves right: when both joints move, the actuator friction lands on the joints in the proportion the differential dictates, which two independent joint models can't represent. The effective values are logged per actuator at startup.
+
+**Which velocity.** Friction compensation needs the velocity the controller intends, not the measured one (which would make the Coulomb sign chatter at standstill):
+
+- **`PVC`**: the claimed `velocity` command. Without a claimed `velocity` (e.g. `position` only) there is no compensation.
+- **`TC`**: the claimed `friction_velocity`, e.g. a reference velocity of an impedance controller; `0` (no compensation) if it isn't claimed. A torque controller that wants no compensation, such as gravity compensation, writes `0`.
+- **`IDLE`**: none.
+
+The velocity runs through the same joint-to-actuator conversion as the commands, so for the differential `v_a = v_1 + v_2`, `v_b = v_1 - v_2`.
+
+**Limits and interactions:**
+
+- The clamp is applied after the joint-space `torque_ff` clamp, so the total torque can exceed the URDF effort limit by up to `friction_max_fraction`. Keep `servo.max_current_A` above that sum.
+- The compensation is added after everything a controller does: a controller's own torque scaling, rate limits and start ramps don't apply to it. A controller that ramps in from the measured torque starts from a torque that already contains the previous compensation: if its reference keeps moving during the ramp, the friction is counted twice, fading out until the ramp ends. With a holding reference (the default after activation) nothing is doubled, only the previous compensation fades out with the ramp.
+- A blocked joint with a moving reference gets up to `coulomb` pushed in the reference direction.
+- The `torque_ff` diagnostic state interface shows the feedforward torque the drive received, friction included.
+- The MuJoCo hardware (`robotarm_mujoco_hardware`) accepts `friction_velocity` with the same claim rules but has no compensation.
 
 ### Watchdog and fault handling
 

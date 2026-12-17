@@ -180,7 +180,7 @@ protected:
         state_.clear();
         const auto cmd_names = controller_->command_interface_configuration().names;
         const auto state_names = controller_->state_interface_configuration().names;
-        ASSERT_EQ(cmd_names.size(), dof_);
+        ASSERT_EQ(cmd_names.size(), 2 * dof_);
         ASSERT_EQ(state_names.size(), 3 * dof_);
 
         std::vector<hardware_interface::LoanedCommandInterface> loaned_cmd;
@@ -251,6 +251,15 @@ protected:
             t[j] = cmd_[j]->get_optional<double>().value();
         }
         return t;
+    }
+
+    Eigen::VectorXd friction_velocity() const
+    {
+        Eigen::VectorXd v(dof_);
+        for (size_t j = 0; j < dof_; ++j) {
+            v[j] = cmd_[dof_ + j]->get_optional<double>().value();
+        }
+        return v;
     }
 
     // own model, outside of any measured window
@@ -563,8 +572,34 @@ TEST_F(CartesianImpedanceTest, GcIgnoresReferences)
     EXPECT_VEC_NEAR(tau(), gravity(q), exact);
 }
 
+TEST_F(CartesianImpedanceTest, GcWritesNoFrictionVelocity)
+{
+    const Eigen::VectorXd q = regular_pose();
+    start(q, make_params("gc"));
+    set_reference(q, Eigen::VectorXd::Ones(dof_));
+    set_state(q, Eigen::VectorXd::Constant(dof_, 0.5));
+    ASSERT_TRUE(step(1).ok);
+    EXPECT_VEC_NEAR(friction_velocity(), Eigen::VectorXd::Zero(dof_), exact);
+}
+
 // ---------------------------------------------------------------------------------------------------
 // impedance mode
+
+TEST_F(CartesianImpedanceTest, ImpedanceWritesReferenceVelocityAsFrictionVelocity)
+{
+    const Eigen::VectorXd q = regular_pose();
+    start(q, make_params("impedance"));
+    const Eigen::VectorXd dq_d = Eigen::VectorXd::LinSpaced(dof_, -0.3, 0.3);
+    set_reference(q, dq_d);
+    set_state(q, Eigen::VectorXd::Constant(dof_, 0.5));
+    ASSERT_TRUE(step(1).ok);
+    EXPECT_VEC_NEAR(friction_velocity(), dq_d, exact);
+
+    // no velocity reference: no friction compensation
+    set_reference(q);
+    ASSERT_TRUE(step(1).ok);
+    EXPECT_VEC_NEAR(friction_velocity(), Eigen::VectorXd::Zero(dof_), exact);
+}
 
 TEST_F(CartesianImpedanceTest, ImpedanceWithoutReferenceHoldsActivationPose)
 {

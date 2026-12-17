@@ -4,9 +4,13 @@
 #include "moteus_interface/IdentityTransmission.hpp"
 #include "moteus_interface/DifferentialTransmission.hpp"
 
+#include <urdf_parser/urdf_parser.h>
+
 #include <algorithm>
+#include <cmath>
 #include <ctime>
 #include <numeric>
+#include <optional>
 
 // set via CMake option MOTEUS_TRANSPORT_DEBUG
 #ifndef MOTEUS_TRANSPORT_DEBUG
@@ -75,6 +79,7 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
     hw_commands_velocity_.assign(num_joints, 0.0);
     hw_commands_torque_ff_.assign(num_joints, 0.0);
     hw_commands_effort_.assign(num_joints, 0.0);
+    hw_commands_friction_velocity_.assign(num_joints, 0.0);
 
     joint_commands_position_.assign(num_joints, std::numeric_limits<double>::quiet_NaN());
     joint_commands_velocity_.assign(num_joints, 0.0);
@@ -83,6 +88,39 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
     hw_states_position_.assign(num_joints, std::numeric_limits<double>::quiet_NaN());
     hw_states_velocity_.assign(num_joints, 0.0);
     hw_states_effort_.assign(num_joints, 0.0);
+
+    // friction compensation settings, only needed once a joint declares friction
+    std::optional<double> friction_smoothing_velocity;
+    std::optional<double> friction_max_fraction;
+    for (const auto& [name, value] : {std::pair<std::string, std::optional<double>*>{"friction_smoothing_velocity", &friction_smoothing_velocity},
+                                      {"friction_max_fraction", &friction_max_fraction}})
+    {
+        auto param_it = info_.hardware_parameters.find(name);
+        if (param_it == info_.hardware_parameters.end()) continue;
+        try
+        {
+            *value = std::stod(param_it->second);
+        }
+        catch (const std::exception&)
+        {
+            RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"), "Hardware parameter '%s' is not a number: '%s'",
+                name.c_str(), param_it->second.c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+    }
+    if (friction_max_fraction && !(*friction_max_fraction >= 0.0 && *friction_max_fraction <= 1.0))
+    {
+        RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"), "Hardware parameter 'friction_max_fraction' must be in [0, 1], got %f",
+            *friction_max_fraction);
+        return hardware_interface::CallbackReturn::ERROR;
+    }
+
+    const urdf::ModelInterfaceSharedPtr urdf_model = urdf::parseURDF(info_.original_xml);
+    if (!urdf_model)
+    {
+        RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"), "Failed to parse the URDF for the joint friction!");
+        return hardware_interface::CallbackReturn::ERROR;
+    }
 
     joints_.resize(num_joints);
 
@@ -114,6 +152,33 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
             return hardware_interface::CallbackReturn::ERROR;
         }
         joints_[i].limits_ = limit_it->second;
+
+        // a joint without <dynamics> has no friction
+        const urdf::JointConstSharedPtr urdf_joint = urdf_model->getJoint(joints_[i].name_);
+        if (!urdf_joint || !urdf_joint->dynamics ||
+            (urdf_joint->dynamics->friction == 0.0 && urdf_joint->dynamics->damping == 0.0))
+        {
+            continue;
+        }
+        if (!friction_smoothing_velocity || !friction_max_fraction)
+        {
+            RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"),
+                "Joint %s has friction, hardware parameters 'friction_smoothing_velocity' and 'friction_max_fraction' are needed!",
+                joints_[i].name_.c_str());
+            return hardware_interface::CallbackReturn::ERROR;
+        }
+        FrictionParams friction;
+        friction.coulomb = urdf_joint->dynamics->friction;
+        friction.viscous = urdf_joint->dynamics->damping;
+        friction.smoothing_velocity = *friction_smoothing_velocity;
+        friction.max = *friction_max_fraction * joints_[i].limits_.max_effort;
+        if (!joints_[i].friction_.configure(friction))
+        {
+            RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"),
+                "Joint %s has invalid friction: coulomb %f, viscous %f, smoothing velocity %f, max %f",
+                joints_[i].name_.c_str(), friction.coulomb, friction.viscous, friction.smoothing_velocity, friction.max);
+            return hardware_interface::CallbackReturn::ERROR;
+        }
     }
 
     // Actuator space
@@ -211,8 +276,18 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
             auto& actuator = actuators_[actuator_idx];
 
             t = std::make_unique<transmission::IdentityTransmission>(
-                transmission::JointPort{joint.command_handle_, joint.state_handle_, &joint.cmd_mode_, &joint.interfaces_},
-                transmission::ActuatorPort{actuator.command_handle_, actuator.state_handle_, &actuator.cmd_mode_, &actuator.home_position_},
+                transmission::JointPort{joint.command_handle_,
+                                        joint.state_handle_,
+                                        &joint.cmd_mode_,
+                                        &joint.interfaces_,
+                                        &joint.friction_
+                                    },
+                transmission::ActuatorPort{actuator.command_handle_,
+                                           actuator.state_handle_,
+                                           &actuator.cmd_mode_,
+                                           &actuator.home_position_,
+                                           &actuator.friction_
+                                        },
                 joint.encoder_offset_);
 
             if (!claim_transmission(joint, "Joint", t.get())) return hardware_interface::CallbackReturn::ERROR;
@@ -269,10 +344,30 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
             }
 
             t = std::make_unique<transmission::DifferentialTransmission>(
-                transmission::JointPort{joint_1.command_handle_, joint_1.state_handle_, &joint_1.cmd_mode_, &joint_1.interfaces_},
-                transmission::JointPort{joint_2.command_handle_, joint_2.state_handle_, &joint_2.cmd_mode_, &joint_2.interfaces_},
-                transmission::ActuatorPort{actuator_a.command_handle_, actuator_a.state_handle_, &actuator_a.cmd_mode_, &actuator_a.home_position_},
-                transmission::ActuatorPort{actuator_b.command_handle_, actuator_b.state_handle_, &actuator_b.cmd_mode_, &actuator_b.home_position_},
+                transmission::JointPort{joint_1.command_handle_,
+                                        joint_1.state_handle_,
+                                        &joint_1.cmd_mode_,
+                                        &joint_1.interfaces_,
+                                        &joint_1.friction_
+                                    },
+                transmission::JointPort{joint_2.command_handle_,
+                                        joint_2.state_handle_,
+                                        &joint_2.cmd_mode_,
+                                        &joint_2.interfaces_,
+                                        &joint_2.friction_
+                                    },
+                transmission::ActuatorPort{actuator_a.command_handle_,
+                                           actuator_a.state_handle_,
+                                           &actuator_a.cmd_mode_,
+                                           &actuator_a.home_position_,
+                                           &actuator_a.friction_
+                                        },
+                transmission::ActuatorPort{actuator_b.command_handle_,
+                                           actuator_b.state_handle_,
+                                           &actuator_b.cmd_mode_,
+                                           &actuator_b.home_position_,
+                                           &actuator_b.friction_
+                                        },
                 joint_1.encoder_offset_, joint_2.encoder_offset_, joint1_uses_actuator_a);
 
             if (!claim_transmission(joint_1, "Joint", t.get())) return hardware_interface::CallbackReturn::ERROR;
@@ -287,6 +382,7 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
             return hardware_interface::CallbackReturn::ERROR;
         }
 
+        t->joint_to_actuator_friction();
         transmissions_.push_back(std::move(t));
     }
 
@@ -305,6 +401,10 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
             RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"), "Actuator %s has no assigned transmission!", a.name_.c_str());
             return hardware_interface::CallbackReturn::ERROR;
         }
+        const FrictionParams& f = a.friction_.params();
+        RCLCPP_INFO(rclcpp::get_logger("MoteusInterface"),
+            "Actuator %s friction: coulomb %.3f Nm, viscous %.3f Nm·s/rad, smoothing velocity %.3f rad/s, max %.3f Nm",
+            a.name_.c_str(), f.coulomb, f.viscous, f.smoothing_velocity, f.max);
     }
 
     return hardware_interface::CallbackReturn::SUCCESS;
@@ -381,6 +481,12 @@ std::vector<hardware_interface::CommandInterface> MoteusInterface::export_comman
             hardware_interface::HW_IF_EFFORT,
             &hw_commands_effort_[i]
         ));
+
+        command_interfaces.emplace_back(hardware_interface::CommandInterface(
+            info_.joints[i].name,
+            HW_IF_FRICTION_VELOCITY,
+            &hw_commands_friction_velocity_[i]
+        ));
     }
     return command_interfaces;
 }
@@ -429,15 +535,16 @@ hardware_interface::return_type MoteusInterface::prepare_command_mode_switch(con
             for (const auto& joint : joints_) {
                 if (joint.transmission_ != transmission) continue;
                 RCLCPP_ERROR(rclcpp::get_logger("MoteusInterface"),
-                    "Rejecting mode switch on joint [%s]: target {%s%s%s%s } %s",
+                    "Rejecting mode switch on joint [%s]: target {%s%s%s%s%s } %s",
                     joint.name_.c_str(),
                     joint.interfaces_.position  ? " position"  : "",
                     joint.interfaces_.velocity  ? " velocity"  : "",
                     joint.interfaces_.torque_ff ? " torque_ff" : "",
                     joint.interfaces_.effort    ? " effort"    : "",
+                    joint.interfaces_.friction_velocity ? " friction_velocity" : "",
                     joint.interfaces_.valid()
                         ? "differs from the other joint(s) of its transmission, which must claim identical interfaces"
-                        : "mixes interface groups");
+                        : "mixes interface groups or claims friction_velocity without effort");
             }
             ret = hardware_interface::return_type::ERROR;
             break;
@@ -463,6 +570,7 @@ hardware_interface::return_type MoteusInterface::perform_command_mode_switch(con
             if (interface == joints_[i].name_ + "/velocity")                hw_commands_velocity_[i]  = 0;
             if (interface == joints_[i].name_ + "/" + HW_IF_TORQUE_FF)      hw_commands_torque_ff_[i] = 0;
             if (interface == joints_[i].name_ + "/effort")                  hw_commands_effort_[i]    = 0;
+            if (interface == joints_[i].name_ + "/" + HW_IF_FRICTION_VELOCITY) hw_commands_friction_velocity_[i] = 0;
         }
     }
 
@@ -484,13 +592,14 @@ hardware_interface::return_type MoteusInterface::perform_command_mode_switch(con
 
     for (const auto& joint : joints_) {
         RCLCPP_INFO(rclcpp::get_logger("MoteusInterface"),
-            "Joint [%s] mode: %s | interfaces: Pos=%s, Vel=%s, TorqueFF=%s, Eff=%s",
+            "Joint [%s] mode: %s | interfaces: Pos=%s, Vel=%s, TorqueFF=%s, Eff=%s, FrictionVel=%s",
             joint.name_.c_str(),
             to_string(joint.cmd_mode_),
             joint.interfaces_.position  ? "ON" : "OFF",
             joint.interfaces_.velocity  ? "ON" : "OFF",
             joint.interfaces_.torque_ff ? "ON" : "OFF",
-            joint.interfaces_.effort    ? "ON" : "OFF");
+            joint.interfaces_.effort    ? "ON" : "OFF",
+            joint.interfaces_.friction_velocity ? "ON" : "OFF");
     }
 
     return hardware_interface::return_type::OK;
@@ -940,7 +1049,13 @@ void MoteusInterface::joint_interface_to_joint_physical()
 
         case CommandMode::TC:
             joint_commands_position_[i] = std::numeric_limits<double>::quiet_NaN();
-            joint_commands_velocity_[i] = 0;
+            // not sent in TC, only for the friction compensation
+            if (joints_[i].interfaces_.friction_velocity && std::isfinite(hw_commands_friction_velocity_[i])) {
+                joint_commands_velocity_[i] = hw_commands_friction_velocity_[i];
+            }
+            else {
+                joint_commands_velocity_[i] = 0;
+            }
             if (joints_[i].interfaces_.effort) {
                 joint_commands_torque_[i] = hw_commands_effort_[i];
             }
@@ -968,6 +1083,7 @@ void MoteusInterface::apply_interfaces_to_joint_flags(
             if (interface == joints_[i].name_ + "/velocity")        joints_[i].interfaces_.velocity  = true;
             if (interface == joints_[i].name_ + "/" + HW_IF_TORQUE_FF)  joints_[i].interfaces_.torque_ff = true;
             if (interface == joints_[i].name_ + "/effort")          joints_[i].interfaces_.effort    = true;
+            if (interface == joints_[i].name_ + "/" + HW_IF_FRICTION_VELOCITY) joints_[i].interfaces_.friction_velocity = true;
         }
 
         for (const auto& interface : stop_interfaces) {
@@ -975,6 +1091,7 @@ void MoteusInterface::apply_interfaces_to_joint_flags(
             if (interface == joints_[i].name_ + "/velocity")        joints_[i].interfaces_.velocity  = false;
             if (interface == joints_[i].name_ + "/" + HW_IF_TORQUE_FF)  joints_[i].interfaces_.torque_ff = false;
             if (interface == joints_[i].name_ + "/effort")          joints_[i].interfaces_.effort    = false;
+            if (interface == joints_[i].name_ + "/" + HW_IF_FRICTION_VELOCITY) joints_[i].interfaces_.friction_velocity = false;
         }
     }
 }
@@ -1022,6 +1139,9 @@ bool MoteusInterface::make_cyclic_commands()
                 cmd.feedforward_torque = actuator_commands_torque_[i];
             }
 
+            // friction compensation
+            cmd.feedforward_torque += actuator.friction_.compensate(cmd.velocity * (2.0 * M_PI));
+
             command_frames_[send_idx] = actuator.controller_->MakePosition(cmd);
         }
         else if (actuator.cmd_mode_ == CommandMode::TC) {
@@ -1049,6 +1169,10 @@ bool MoteusInterface::make_cyclic_commands()
             } else {
                 cmd.feedforward_torque = actuator_commands_torque_[i];
             }
+            // friction compensation
+            double friction_velocity = actuator_commands_velocity_[i];
+            cmd.feedforward_torque += actuator.friction_.compensate(friction_velocity);
+
             cmd.kp_scale = 0;
             cmd.kd_scale = 0;
             cmd.ilimit_scale = 0;
@@ -1135,19 +1259,20 @@ bool MoteusInterface::watchdog(bool strict)
 
 bool MoteusInterface::check_joint_interface(hardware_interface::ComponentInfo joint)
 {
-    if (joint.command_interfaces.size() != 4){
-        RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"), 
-                    "Joint %s needs 4 Command-Interfaces!", joint.name.c_str());
+    if (joint.command_interfaces.size() != 5){
+        RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"),
+                    "Joint %s needs 5 Command-Interfaces!", joint.name.c_str());
         return false;
     }
 
     if (joint.command_interfaces[0].name != hardware_interface::HW_IF_POSITION ||
         joint.command_interfaces[1].name != hardware_interface::HW_IF_VELOCITY ||
         joint.command_interfaces[2].name != HW_IF_TORQUE_FF                    ||
-        joint.command_interfaces[3].name != hardware_interface::HW_IF_EFFORT)
+        joint.command_interfaces[3].name != hardware_interface::HW_IF_EFFORT   ||
+        joint.command_interfaces[4].name != HW_IF_FRICTION_VELOCITY)
     {
-        RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"), 
-                    "Joint %s invalid command interface! Expected: position, velocity, torque_ff, effort.", joint.name.c_str());
+        RCLCPP_FATAL(rclcpp::get_logger("MoteusInterface"),
+                    "Joint %s invalid command interface! Expected: position, velocity, torque_ff, effort, friction_velocity.", joint.name.c_str());
         return false;
     }
 

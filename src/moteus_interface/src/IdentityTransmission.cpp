@@ -26,6 +26,11 @@ void moteus_interface::transmission::IdentityTransmission::joint_to_actuator()
     *actuator_.command.effort = *joint_.command.effort;
 }
 
+void moteus_interface::transmission::IdentityTransmission::joint_to_actuator_friction()
+{
+    *actuator_.friction = *joint_.friction;
+}
+
 bool moteus_interface::transmission::IdentityTransmission::validate_mode_switch() const
 {
     return joint_.interfaces->valid();

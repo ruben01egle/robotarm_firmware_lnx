@@ -32,6 +32,7 @@ std::string joint_xml(const std::string& name)
         "  <command_interface name=\"velocity\"/>"
         "  <command_interface name=\"torque_ff\"/>"
         "  <command_interface name=\"effort\"/>"
+        "  <command_interface name=\"friction_velocity\"/>"
         "  <state_interface name=\"position\"/>"
         "  <state_interface name=\"velocity\"/>"
         "  <state_interface name=\"effort\"/>"
@@ -39,28 +40,40 @@ std::string joint_xml(const std::string& name)
         "</joint>";
 }
 
-std::string urdf_joint_xml(const std::string& name, const std::string& parent, const std::string& child, double effort)
+std::string urdf_joint_xml(const std::string& name, const std::string& parent, const std::string& child, double effort,
+                           const std::string& dynamics = "")
 {
     return
         "<joint name=\"" + name + "\" type=\"revolute\">"
         "  <parent link=\"" + parent + "\"/><child link=\"" + child + "\"/>"
         "  <axis xyz=\"0 0 1\"/>"
         "  <limit lower=\"-3.0\" upper=\"3.0\" effort=\"" + std::to_string(effort) + "\" velocity=\"1.0\"/>"
+        + dynamics +
         "</joint>";
 }
 
+const std::string FRICTION_PARAMS =
+    "<param name=\"friction_smoothing_velocity\">0.02</param>"
+    "<param name=\"friction_max_fraction\">0.1</param>";
+
+struct FrictionUrdf
+{
+    std::string j1, j5, j6;      // <dynamics> elements
+    std::string hardware;        // hardware params
+};
+
 // j1: identity transmission, j5/j6: differential transmission (like the wrist)
-std::string make_urdf(double j1_effort = EFFORT_LIMIT)
+std::string make_urdf(double j1_effort = EFFORT_LIMIT, const FrictionUrdf& friction = {})
 {
     return
         "<?xml version=\"1.0\"?>"
         "<robot name=\"test_robot\">"
         "  <link name=\"base\"/><link name=\"l1\"/><link name=\"l5\"/><link name=\"l6\"/>"
-        + urdf_joint_xml("j1", "base", "l1", j1_effort)
-        + urdf_joint_xml("j5", "l1", "l5", EFFORT_LIMIT)
-        + urdf_joint_xml("j6", "l5", "l6", EFFORT_LIMIT) +
+        + urdf_joint_xml("j1", "base", "l1", j1_effort, friction.j1)
+        + urdf_joint_xml("j5", "l1", "l5", EFFORT_LIMIT, friction.j5)
+        + urdf_joint_xml("j6", "l5", "l6", EFFORT_LIMIT, friction.j6) +
         "  <ros2_control name=\"test_system\" type=\"system\">"
-        "    <hardware><plugin>moteus_interface/MoteusInterface</plugin></hardware>"
+        "    <hardware><plugin>moteus_interface/MoteusInterface</plugin>" + friction.hardware + "</hardware>"
         + joint_xml("j1") + joint_xml("j5") + joint_xml("j6") +
         "    <transmission name=\"t1\">"
         "      <plugin>identity</plugin>"
@@ -83,13 +96,14 @@ std::string make_urdf(double j1_effort = EFFORT_LIMIT)
         "</robot>";
 }
 
-ActiveInterfaces make(bool position, bool velocity, bool torque_ff, bool effort)
+ActiveInterfaces make(bool position, bool velocity, bool torque_ff, bool effort, bool friction_velocity = false)
 {
     ActiveInterfaces a;
     a.position = position;
     a.velocity = velocity;
     a.torque_ff = torque_ff;
     a.effort = effort;
+    a.friction_velocity = friction_velocity;
     return a;
 }
 
@@ -147,12 +161,14 @@ protected:
     CommandMode joint_mode(const std::string& name) { return hw->joints_[joint(name)].cmd_mode_; }
     ActiveInterfaces joint_interfaces(const std::string& name) { return hw->joints_[joint(name)].interfaces_; }
     CommandMode actuator_mode(const std::string& name) { return hw->actuators_[actuator(name)].cmd_mode_; }
+    const FrictionParams& actuator_friction(const std::string& name) { return hw->actuators_[actuator(name)].friction_.params(); }
 
     // exported buffers, written by controllers
     double& cmd_position(const std::string& name) { return hw->hw_commands_position_[joint(name)]; }
     double& cmd_velocity(const std::string& name) { return hw->hw_commands_velocity_[joint(name)]; }
     double& cmd_torque_ff(const std::string& name) { return hw->hw_commands_torque_ff_[joint(name)]; }
     double& cmd_effort(const std::string& name) { return hw->hw_commands_effort_[joint(name)]; }
+    double& cmd_friction_velocity(const std::string& name) { return hw->hw_commands_friction_velocity_[joint(name)]; }
 
     // joint physical layer
     double phys_position(const std::string& name) { return hw->joint_commands_position_[joint(name)]; }
@@ -202,12 +218,12 @@ TEST_F(MoteusInterfaceTest, StartsIdle)
     }
 }
 
-TEST_F(MoteusInterfaceTest, ExportsFourCommandInterfacesPerJoint)
+TEST_F(MoteusInterfaceTest, ExportsFiveCommandInterfacesPerJoint)
 {
     const auto names = exported_command_interface_names();
-    ASSERT_EQ(names.size(), 12u);
+    ASSERT_EQ(names.size(), 15u);
     for (const auto& j : {std::string("j1"), std::string("j5"), std::string("j6")}) {
-        for (const auto& i : {"position", "velocity", "torque_ff", "effort"}) {
+        for (const auto& i : {"position", "velocity", "torque_ff", "effort", "friction_velocity"}) {
             EXPECT_NE(std::find(names.begin(), names.end(), j + "/" + i), names.end()) << j << "/" << i;
         }
     }
@@ -216,6 +232,79 @@ TEST_F(MoteusInterfaceTest, ExportsFourCommandInterfacesPerJoint)
 TEST_F(MoteusInterfaceTest, InitFailsWithoutPositiveEffortLimit)
 {
     EXPECT_EQ(init(make_urdf(0.0)), hardware_interface::CallbackReturn::ERROR);
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Friction from the URDF <dynamics>
+// ---------------------------------------------------------------------------------------------
+
+TEST_F(MoteusInterfaceTest, NoDynamicsNoFrictionWithoutParams)
+{
+    for (const auto& a : {"m1", "wa", "wb"}) {
+        EXPECT_EQ(actuator_friction(a).max, 0.0) << a;
+        EXPECT_EQ(actuator_friction(a).coulomb, 0.0) << a;
+    }
+}
+
+TEST_F(MoteusInterfaceTest, FrictionFromDynamicsThroughTransmissions)
+{
+    FrictionUrdf f;
+    f.j1 = "<dynamics damping=\"3.0\" friction=\"1.8\"/>";
+    f.j5 = "<dynamics damping=\"0.04\" friction=\"0.3\"/>";
+    f.j6 = "<dynamics damping=\"0.05\" friction=\"0.36\"/>";
+    f.hardware = FRICTION_PARAMS;
+    ASSERT_EQ(init(make_urdf(EFFORT_LIMIT, f)), hardware_interface::CallbackReturn::SUCCESS);
+
+    EXPECT_NEAR(actuator_friction("m1").coulomb, 1.8, EPS);
+    EXPECT_NEAR(actuator_friction("m1").viscous, 3.0, EPS);
+    EXPECT_NEAR(actuator_friction("m1").smoothing_velocity, 0.02, EPS);
+    EXPECT_NEAR(actuator_friction("m1").max, 0.1 * EFFORT_LIMIT, EPS);
+    for (const auto& a : {"wa", "wb"}) {
+        EXPECT_NEAR(actuator_friction(a).coulomb, (0.3 + 0.36) / 4.0, EPS) << a;
+        EXPECT_NEAR(actuator_friction(a).viscous, (0.04 + 0.05) / 4.0, EPS) << a;
+        EXPECT_NEAR(actuator_friction(a).max, 0.1 * EFFORT_LIMIT, EPS) << a;
+    }
+}
+
+TEST_F(MoteusInterfaceTest, ZeroDynamicsNeedsNoParams)
+{
+    FrictionUrdf f;
+    f.j1 = "<dynamics damping=\"0.0\" friction=\"0.0\"/>";
+    EXPECT_EQ(init(make_urdf(EFFORT_LIMIT, f)), hardware_interface::CallbackReturn::SUCCESS);
+}
+
+TEST_F(MoteusInterfaceTest, DynamicsWithoutParamsFails)
+{
+    FrictionUrdf f;
+    f.j1 = "<dynamics damping=\"0.0\" friction=\"0.5\"/>";
+    EXPECT_EQ(init(make_urdf(EFFORT_LIMIT, f)), hardware_interface::CallbackReturn::ERROR);
+
+    f.hardware = "<param name=\"friction_smoothing_velocity\">0.02</param>";
+    EXPECT_EQ(init(make_urdf(EFFORT_LIMIT, f)), hardware_interface::CallbackReturn::ERROR);
+}
+
+TEST_F(MoteusInterfaceTest, InvalidParamsFailEvenWithoutDynamics)
+{
+    FrictionUrdf f;
+    for (const auto& hardware : {"<param name=\"friction_max_fraction\">1.5</param>",
+                                 "<param name=\"friction_max_fraction\">-0.1</param>",
+                                 "<param name=\"friction_smoothing_velocity\">abc</param>"}) {
+        f.hardware = hardware;
+        EXPECT_EQ(init(make_urdf(EFFORT_LIMIT, f)), hardware_interface::CallbackReturn::ERROR) << hardware;
+    }
+}
+
+TEST_F(MoteusInterfaceTest, InvalidFrictionFails)
+{
+    FrictionUrdf f;
+    f.hardware = FRICTION_PARAMS;
+    f.j1 = "<dynamics damping=\"0.0\" friction=\"-0.5\"/>";
+    EXPECT_EQ(init(make_urdf(EFFORT_LIMIT, f)), hardware_interface::CallbackReturn::ERROR);
+
+    f.j1 = "<dynamics damping=\"0.0\" friction=\"0.5\"/>";
+    f.hardware = "<param name=\"friction_smoothing_velocity\">0.0</param><param name=\"friction_max_fraction\">0.1</param>";
+    EXPECT_EQ(init(make_urdf(EFFORT_LIMIT, f)), hardware_interface::CallbackReturn::ERROR);
 }
 
 
@@ -239,6 +328,16 @@ TEST_F(MoteusInterfaceTest, SpecTable)
     EXPECT_EQ(switch_from({"j1/position", "j1/velocity"}, {}, {"j1/position", "j1/velocity"}), return_type::OK);
     // mixed in a single request
     EXPECT_EQ(switch_from({}, {"j1/velocity", "j1/effort"}), return_type::ERROR);
+    // friction_velocity: torque group, only together with effort
+    EXPECT_EQ(switch_from({}, {"j1/effort", "j1/friction_velocity"}), return_type::OK);
+    EXPECT_EQ(switch_from({"j1/effort"}, {"j1/friction_velocity"}), return_type::OK);
+    EXPECT_EQ(switch_from({}, {"j1/friction_velocity"}), return_type::ERROR);
+    EXPECT_EQ(switch_from({"j1/effort", "j1/friction_velocity"}, {}, {"j1/effort"}), return_type::ERROR);
+    EXPECT_EQ(switch_from({"j1/effort", "j1/friction_velocity"}, {}, {"j1/effort", "j1/friction_velocity"}), return_type::OK);
+    EXPECT_EQ(switch_from({"j1/position"}, {"j1/friction_velocity"}), return_type::ERROR);
+    EXPECT_EQ(switch_from({"j1/torque_ff"}, {"j1/effort", "j1/friction_velocity"}), return_type::ERROR);
+    EXPECT_EQ(switch_from({"j1/effort", "j1/friction_velocity"}, {"j1/position", "j1/velocity"},
+                          {"j1/effort", "j1/friction_velocity"}), return_type::OK);
 }
 
 TEST_F(MoteusInterfaceTest, ModesFollowClaims)
@@ -340,6 +439,15 @@ TEST_F(MoteusInterfaceTest, DifferentialRejectsReleasingOneJointOnly)
     EXPECT_EQ(actuator_mode("wb"), CommandMode::IDLE);
 }
 
+TEST_F(MoteusInterfaceTest, DifferentialFrictionVelocityNeedsBothJoints)
+{
+    EXPECT_EQ(do_switch({"j5/effort", "j5/friction_velocity", "j6/effort"}), return_type::ERROR);
+    EXPECT_EQ(do_switch({"j5/effort", "j5/friction_velocity", "j6/effort", "j6/friction_velocity"}), return_type::OK);
+    EXPECT_EQ(joint_interfaces("j5"), make(false, false, false, true, true));
+    EXPECT_EQ(actuator_mode("wa"), CommandMode::TC);
+    EXPECT_EQ(actuator_mode("wb"), CommandMode::TC);
+}
+
 TEST_F(MoteusInterfaceTest, DifferentialSwitchDoesNotTouchOtherTransmissions)
 {
     ASSERT_EQ(do_switch({"j1/effort"}), return_type::OK);
@@ -365,6 +473,13 @@ TEST_F(MoteusInterfaceTest, PerformResetsOnlyNewlyClaimedInterfaces)
     EXPECT_EQ(cmd_torque_ff("j1"), 0.0);
     EXPECT_EQ(cmd_velocity("j1"), 2.0);
     EXPECT_EQ(cmd_effort("j1"), 4.0);
+}
+
+TEST_F(MoteusInterfaceTest, PerformResetsFrictionVelocity)
+{
+    cmd_friction_velocity("j1") = 3.0;
+    ASSERT_EQ(do_switch({"j1/effort", "j1/friction_velocity"}), return_type::OK);
+    EXPECT_EQ(cmd_friction_velocity("j1"), 0.0);
 }
 
 TEST_F(MoteusInterfaceTest, PerformDoesNotResetStillClaimedInterfaces)
@@ -463,6 +578,58 @@ TEST_F(MoteusInterfaceTest, MuxTorqueControlUsesEffortOnly)
     EXPECT_EQ(phys_velocity("j1"), 0.0);
     EXPECT_EQ(phys_torque("j1"), 1.5);
     EXPECT_EQ(act_torque("m1"), 1.5);
+}
+
+TEST_F(MoteusInterfaceTest, MuxTorqueControlCarriesFrictionVelocity)
+{
+    ASSERT_EQ(do_switch({"j1/effort", "j1/friction_velocity"}), return_type::OK);
+    cmd_velocity("j1") = 9.0;   // other group
+    cmd_effort("j1") = 1.5;
+    cmd_friction_velocity("j1") = 0.4;
+
+    resolve_commands();
+
+    EXPECT_TRUE(std::isnan(phys_position("j1")));
+    EXPECT_EQ(phys_velocity("j1"), 0.4);
+    EXPECT_EQ(phys_torque("j1"), 1.5);
+    EXPECT_EQ(act_velocity("m1"), 0.4);
+    EXPECT_EQ(act_torque("m1"), 1.5);
+
+    cmd_friction_velocity("j1") = kNaN;
+    resolve_commands();
+    EXPECT_EQ(phys_velocity("j1"), 0.0);
+}
+
+TEST_F(MoteusInterfaceTest, MuxTorqueControlWithoutFrictionVelocityIgnoresIt)
+{
+    ASSERT_EQ(do_switch({"j1/effort"}), return_type::OK);
+    cmd_friction_velocity("j1") = 0.4;   // not claimed
+
+    resolve_commands();
+
+    EXPECT_EQ(phys_velocity("j1"), 0.0);
+}
+
+TEST_F(MoteusInterfaceTest, MuxPvcIgnoresFrictionVelocity)
+{
+    ASSERT_EQ(do_switch({"j1/position", "j1/velocity"}), return_type::OK);
+    cmd_velocity("j1") = 0.2;
+    cmd_friction_velocity("j1") = 9.0;   // other group
+
+    resolve_commands();
+
+    EXPECT_EQ(phys_velocity("j1"), 0.2);
+}
+
+TEST_F(MoteusInterfaceTest, MuxFrictionVelocityThroughDifferential)
+{
+    ASSERT_EQ(do_switch({"j5/effort", "j5/friction_velocity", "j6/effort", "j6/friction_velocity"}), return_type::OK);
+    cmd_friction_velocity("j5") = 0.3;  cmd_friction_velocity("j6") = 0.1;
+
+    resolve_commands();
+
+    EXPECT_NEAR(act_velocity("wa"), 0.4, EPS);
+    EXPECT_NEAR(act_velocity("wb"), 0.2, EPS);
 }
 
 TEST_F(MoteusInterfaceTest, MuxThroughDifferential)

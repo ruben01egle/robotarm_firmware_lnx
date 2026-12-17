@@ -12,18 +12,21 @@ struct ActiveInterfaces
     bool velocity = false;
     bool torque_ff = false;
     bool effort = false;
+    bool friction_velocity = false;
 
     bool operator==(const ActiveInterfaces& other) const
     {
         return position == other.position && velocity == other.velocity &&
-               torque_ff == other.torque_ff && effort == other.effort;
+               torque_ff == other.torque_ff && effort == other.effort &&
+               friction_velocity == other.friction_velocity;
     }
     bool operator!=(const ActiveInterfaces& other) const { return !(*this == other); }
 
     bool any_pv() const    { return position || velocity || torque_ff; }
-    bool any_torque() const { return effort; }
+    bool any_torque() const { return effort || friction_velocity; }
     bool none() const       { return !any_pv() && !any_torque(); }
-    bool valid() const { return !(any_pv() && any_torque()); }
+    // friction_velocity alone would be TC without torque
+    bool valid() const { return !(any_pv() && any_torque()) && !(friction_velocity && !effort); }
 };
 
 enum class CommandMode : uint8_t 

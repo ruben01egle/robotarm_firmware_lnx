@@ -34,6 +34,7 @@ std::unordered_map<std::string, ServoGains> load_servo_gains(
 //  - nothing claimed: holds its current position, like the moteus in its idle mode
 //  - a newly claimed command starts at NaN position / 0 velocity / 0 torque_ff / 0 effort, like in moteus_interface
 //  - effort mixed with position/velocity/torque_ff on one joint is rejected, like by moteus_interface
+//  - friction_velocity is accepted with effort only, like by moteus_interface, and ignored: no friction compensation
 //  - after a world reset (reset_world service, viewer), idle joints hold the reset pose
 class RobotarmMujocoSystem : public mujoco_ros2_control::MujocoSystemInterface
 {
@@ -61,13 +62,13 @@ private:
     static constexpr double NaN = std::numeric_limits<double>::quiet_NaN();
     static constexpr long NONE = -1;
 
-    enum Kind { POSITION = 0, VELOCITY = 1, TORQUE_FF = 2, EFFORT = 3, KINDS = 4 };
+    enum Kind { POSITION = 0, VELOCITY = 1, TORQUE_FF = 2, EFFORT = 3, FRICTION_VELOCITY = 4, KINDS = 5 };
 
     struct Joint
     {
         std::string name;
-        bool exported[KINDS] = {false, false, false, false};   // command interfaces of the URDF
-        bool claimed[KINDS] = {false, false, false, false};
+        bool exported[KINDS] = {};   // command interfaces of the URDF
+        bool claimed[KINDS] = {};
         long state_position = NONE;   // index into states_
         long state_velocity = NONE;
         long base_effort = NONE;      // index into base_commands_
@@ -77,7 +78,8 @@ private:
 
         bool idle() const
         {
-            return !claimed[POSITION] && !claimed[VELOCITY] && !claimed[TORQUE_FF] && !claimed[EFFORT];
+            return !claimed[POSITION] && !claimed[VELOCITY] && !claimed[TORQUE_FF] && !claimed[EFFORT] &&
+                   !claimed[FRICTION_VELOCITY];
         }
     };
 

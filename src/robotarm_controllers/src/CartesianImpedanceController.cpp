@@ -91,6 +91,10 @@ controller_interface::InterfaceConfiguration CartesianImpedanceController::comma
     {
         command_interfaces_config.names.push_back(joint + "/effort");
     }
+    for (const auto & joint : rbd_joint_names_)
+    {
+        command_interfaces_config.names.push_back(joint + "/friction_velocity");
+    }
 
     return command_interfaces_config;
 }
@@ -356,9 +360,12 @@ controller_interface::return_type CartesianImpedanceController::update_and_write
     }
     data_.ref.tau_cmd = data_.tmp.tau_new;
 
-    for (size_t i = 0; i < rbd_.get_dof(); ++i)
+    const size_t n = rbd_.get_dof();
+    for (size_t i = 0; i < n; ++i)
     {
         (void)command_interfaces_[i].set_value(data_.ref.tau_cmd[i]);
+        // gc gets no friction compensation
+        (void)command_interfaces_[n + i].set_value(mode_ == Mode::IMPEDANCE ? data_.ref.dq_ref[i] : 0.0);
     }
 
     return controller_interface::return_type::OK;

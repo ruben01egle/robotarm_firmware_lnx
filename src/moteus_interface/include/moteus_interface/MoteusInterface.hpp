@@ -15,11 +15,13 @@
 #include "moteus_interface/CommandMode.hpp"
 #include "moteus_interface/Transport.hpp"
 #include "moteus_interface/Transmission.hpp"
+#include "moteus_interface/Friction.hpp"
 
 namespace moteus_interface
 {
 
 constexpr char HW_IF_TORQUE_FF[] = "torque_ff";
+constexpr char HW_IF_FRICTION_VELOCITY[] = "friction_velocity";
 
 // hw_diagnostics state interfaces, exported per actuator (prefix = actuator name)
 constexpr char HW_IF_ROTOR_POSITION[] = "rotor_position";
@@ -45,6 +47,7 @@ private:
 
         CommandMode cmd_mode_ = CommandMode::IDLE;
         ActiveInterfaces interfaces_;
+        Friction friction_;
 
         transmission::Handle command_handle_;   // points to joint_commands_*_[i]
         transmission::Handle state_handle_;     // points to hw_states_*_[i]
@@ -82,6 +85,7 @@ private:
         static constexpr double FILTER_ALPHA = 0.01;
         
         std::shared_ptr<mjbots::moteus::Controller> controller_;
+        Friction friction_;
         
         transmission::Handle command_handle_;   // points to actuator_commands_*_[i]
         transmission::Handle state_handle_;     // points to actuator_states_*_[i]
@@ -203,6 +207,7 @@ private:
 
     // group torque control
     std::vector<double> hw_commands_effort_;
+    std::vector<double> hw_commands_friction_velocity_;
 
     // joint state interfaces
     std::vector<double> hw_states_position_;
@@ -211,7 +216,7 @@ private:
 
     // joint space physical
     std::vector<double> joint_commands_position_;
-    std::vector<double> joint_commands_velocity_;
+    std::vector<double> joint_commands_velocity_;     // intended velocity, sent in PVC, only for the friction compensation in TC
     std::vector<double> joint_commands_torque_;
 
     // actuator space physical

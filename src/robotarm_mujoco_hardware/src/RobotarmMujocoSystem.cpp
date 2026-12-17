@@ -21,11 +21,12 @@ namespace {
 
 constexpr const char* PIDS_PARAMETER = "pids_config_file";
 constexpr const char* HW_IF_TORQUE_FF = "torque_ff";   // as in moteus_interface
+constexpr const char* HW_IF_FRICTION_VELOCITY = "friction_velocity";
 
 const char* interface_name(int kind)
 {
     static const char* names[] = {hardware_interface::HW_IF_POSITION, hardware_interface::HW_IF_VELOCITY,
-                                  HW_IF_TORQUE_FF, hardware_interface::HW_IF_EFFORT};
+                                  HW_IF_TORQUE_FF, hardware_interface::HW_IF_EFFORT, HW_IF_FRICTION_VELOCITY};
     return names[kind];
 }
 
@@ -287,6 +288,10 @@ hardware_interface::return_type RobotarmMujocoSystem::prepare_command_mode_switc
         if (claims[i][EFFORT] && (claims[i][POSITION] || claims[i][VELOCITY] || claims[i][TORQUE_FF])) {
             RCLCPP_ERROR(get_logger(), "Joint %s: effort cannot be claimed together with position/velocity/torque_ff",
                          joints_[i].name.c_str());
+            return hardware_interface::return_type::ERROR;
+        }
+        if (claims[i][FRICTION_VELOCITY] && !claims[i][EFFORT]) {
+            RCLCPP_ERROR(get_logger(), "Joint %s: friction_velocity needs effort", joints_[i].name.c_str());
             return hardware_interface::return_type::ERROR;
         }
     }

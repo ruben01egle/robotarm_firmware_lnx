@@ -22,10 +22,11 @@ struct JointData
     double st_pos = 0.0, st_vel = 0.0, st_eff = 0.0;
     CommandMode mode = CommandMode::IDLE;
     ActiveInterfaces interfaces;
+    Friction friction;
 
     JointPort port()
     {
-        return JointPort{Handle{&cmd_pos, &cmd_vel, &cmd_eff}, Handle{&st_pos, &st_vel, &st_eff}, &mode, &interfaces};
+        return JointPort{Handle{&cmd_pos, &cmd_vel, &cmd_eff}, Handle{&st_pos, &st_vel, &st_eff}, &mode, &interfaces, &friction};
     }
 };
 
@@ -35,10 +36,11 @@ struct ActuatorData
     double st_pos = 0.0, st_vel = 0.0, st_eff = 0.0;
     CommandMode mode = CommandMode::IDLE;
     double home = 0.0;
+    Friction friction;
 
     ActuatorPort port()
     {
-        return ActuatorPort{Handle{&cmd_pos, &cmd_vel, &cmd_eff}, Handle{&st_pos, &st_vel, &st_eff}, &mode, &home};
+        return ActuatorPort{Handle{&cmd_pos, &cmd_vel, &cmd_eff}, Handle{&st_pos, &st_vel, &st_eff}, &mode, &home, &friction};
     }
 
     // pretend the motor reached exactly what was commanded
@@ -64,6 +66,16 @@ ActiveInterfaces effort_only()
     ActiveInterfaces a;
     a.effort = true;
     return a;
+}
+
+FrictionParams friction_params(double coulomb, double viscous, double smoothing_velocity, double max)
+{
+    FrictionParams p;
+    p.coulomb = coulomb;
+    p.viscous = viscous;
+    p.smoothing_velocity = smoothing_velocity;
+    p.max = max;
+    return p;
 }
 
 ActiveInterfaces mixed()
@@ -110,6 +122,45 @@ TEST_F(DifferentialTransmissionTest, JointToActuator)
     // effort: a = (j1 + j2) / 2, b = (j1 - j2) / 2
     EXPECT_NEAR(a.cmd_eff, 1.5, EPS);
     EXPECT_NEAR(b.cmd_eff, 0.5, EPS);
+}
+
+TEST_F(DifferentialTransmissionTest, FrictionSplitsEquallyOnBothActuators)
+{
+    auto t = make();
+    ASSERT_TRUE(j1.friction.configure(friction_params(0.3, 0.04, 0.02, 0.4)));
+    ASSERT_TRUE(j2.friction.configure(friction_params(0.36, 0.05, 0.02, 0.6)));
+
+    t.joint_to_actuator_friction();
+
+    for (const auto* act : {&a, &b}) {
+        const FrictionParams& f = act->friction.params();
+        // coulomb/viscous: a single joint move drives both actuators, (j1 + j2) / 4
+        EXPECT_NEAR(f.coulomb, 0.165, EPS);
+        EXPECT_NEAR(f.viscous, 0.0225, EPS);
+        EXPECT_NEAR(f.smoothing_velocity, 0.02, EPS);
+        // torque limit maps like effort, (j1 + j2) / 2
+        EXPECT_NEAR(f.max, 0.5, EPS);
+    }
+}
+
+// the split reproduces the joint friction of a single joint move with the differential's own mappings
+TEST_F(DifferentialTransmissionTest, SplitFrictionReproducesSingleJointMove)
+{
+    auto t = make();
+    ASSERT_TRUE(j1.friction.configure(friction_params(0.3, 0.04, 0.02, 10.0)));
+    ASSERT_TRUE(j2.friction.configure(friction_params(0.3, 0.04, 0.02, 10.0)));
+    t.joint_to_actuator_friction();
+
+    for (const double v : {0.5, -0.5}) {
+        j1.cmd_vel = v;  j2.cmd_vel = 0.0;
+        t.joint_to_actuator();
+        a.st_eff = a.friction.compensate(a.cmd_vel);
+        b.st_eff = b.friction.compensate(b.cmd_vel);
+        t.actuator_to_joint();
+
+        EXPECT_NEAR(j1.st_eff, j1.friction.compensate(v), EPS) << v;
+        EXPECT_NEAR(j2.st_eff, 0.0, EPS) << v;
+    }
 }
 
 TEST_F(DifferentialTransmissionTest, ActuatorToJoint)
@@ -413,6 +464,20 @@ TEST_F(IdentityTransmissionTest, PerformPropagatesMode)
     j.mode = CommandMode::PVC;
     t.perform_mode_switch();
     EXPECT_EQ(act.mode, CommandMode::PVC);
+}
+
+TEST_F(IdentityTransmissionTest, FrictionIsCopied)
+{
+    auto t = make();
+    ASSERT_TRUE(j.friction.configure(friction_params(1.8, 3.0, 0.02, 3.5)));
+
+    t.joint_to_actuator_friction();
+
+    const FrictionParams& f = act.friction.params();
+    EXPECT_EQ(f.coulomb, 1.8);
+    EXPECT_EQ(f.viscous, 3.0);
+    EXPECT_EQ(f.smoothing_velocity, 0.02);
+    EXPECT_EQ(f.max, 3.5);
 }
 
 TEST_F(IdentityTransmissionTest, HomeAppliesOffsetAndWraps)

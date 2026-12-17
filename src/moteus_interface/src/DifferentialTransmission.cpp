@@ -46,6 +46,23 @@ void moteus_interface::transmission::DifferentialTransmission::joint_to_actuator
     *actuator_b_.command.effort = (*joint1_.command.effort - *joint2_.command.effort) / 2.0;
 }
 
+void moteus_interface::transmission::DifferentialTransmission::joint_to_actuator_friction()
+{
+    const FrictionParams& j1 = joint1_.friction->params();
+    const FrictionParams& j2 = joint2_.friction->params();
+
+    // equal motors: a single joint move drives both, so each sees a quarter of the joint pair
+    FrictionParams a;
+    a.coulomb = (j1.coulomb + j2.coulomb) / 4.0;
+    a.viscous = (j1.viscous + j2.viscous) / 4.0;
+    a.smoothing_velocity = (j1.smoothing_velocity + j2.smoothing_velocity) / 2.0;
+    // a torque limit maps like the effort command
+    a.max = (j1.max + j2.max) / 2.0;
+
+    actuator_a_.friction->configure(a);
+    actuator_b_.friction->configure(a);
+}
+
 bool moteus_interface::transmission::DifferentialTransmission::validate_mode_switch() const
 {
     return joint1_.interfaces->valid() && joint2_.interfaces->valid() &&

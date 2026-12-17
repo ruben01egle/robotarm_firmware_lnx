@@ -16,6 +16,7 @@ find_package(hardware_interface REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(rclcpp_lifecycle REQUIRED)
+find_package(urdfdom REQUIRED)
 # uncomment the following section in order to fill in
 # further dependencies manually.
 # find_package(<dependency> REQUIRED)
@@ -34,6 +35,7 @@ add_library(${PROJECT_NAME} SHARED
   src/TransportUSB.cpp
   src/IdentityTransmission.cpp
   src/DifferentialTransmission.cpp
+  src/Friction.cpp
 )
 
 # verbose per-cycle transport diagnostics (raw fdcanusb lines on every failed cycle)
@@ -54,6 +56,7 @@ target_link_libraries(${PROJECT_NAME}
   pluginlib::pluginlib
   rclcpp::rclcpp
   rclcpp_lifecycle::rclcpp_lifecycle
+  urdfdom::urdfdom_model
   moteus::cpp
 )
 
@@ -101,6 +104,9 @@ if(BUILD_TESTING)
 
   ament_add_gtest(test_transport_diagnostics test/test_transport_diagnostics.cpp)
   target_link_libraries(test_transport_diagnostics ${PROJECT_NAME})
+
+  ament_add_gtest(test_friction test/test_friction.cpp)
+  target_link_libraries(test_friction ${PROJECT_NAME})
 endif()
 
 ament_package()

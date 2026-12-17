@@ -5,6 +5,7 @@
 #include <cstddef>
 
 #include "moteus_interface/CommandMode.hpp"
+#include "moteus_interface/Friction.hpp"
 
 namespace moteus_interface::transmission
 {
@@ -28,6 +29,7 @@ struct JointPort
     Handle state;
     CommandMode* mode = nullptr;
     ActiveInterfaces* interfaces = nullptr;
+    Friction* friction = nullptr;
 };
 
 struct ActuatorPort
@@ -35,11 +37,10 @@ struct ActuatorPort
     Handle command;
     Handle state;
     CommandMode* mode = nullptr;
-    // Homing-only scratch: raw kEncoder1Position reading in, corrected/combined actuator-space
-    // home command out (see Actuator::home_position_ for the dual-use explanation). Joint-space
-    // calibration data doesn't need an equivalent -- it's passed into the Transmission
-    // constructor by value instead.
+    // Homing-only scratch: raw kEncoder1Position reading in,
+    // corrected/combined actuator-space home command out
     double* home = nullptr;
+    Friction* friction = nullptr;
 };
 
 class Transmission
@@ -48,22 +49,18 @@ public:
     Transmission() = default;
     virtual ~Transmission() = default;
 
+    // convert physical values only, the mode decides which command interface fills them and what is sent
     virtual void actuator_to_joint() = 0;
     virtual void joint_to_actuator() = 0;
 
-    // Read-only check: may this transmission's owned joints move
-    // to the interface combination currently staged on their ActiveInterfaces
-    // by updating the actuators accordingly
     virtual bool validate_mode_switch() const = 0;
-    // Commit: propagate the (already-validated) joint-space CommandMode onto the
-    // actuator-space CommandMode this transmission owns and return if the actuator changed modes
     virtual bool perform_mode_switch() = 0;
+    virtual void joint_to_actuator_friction() = 0;
 
-    // One-shot startup calculation: reads the raw, uncorrected absolute encoder reading(s)
+    // reads the raw, uncorrected absolute encoder reading(s)
     // staged in ActuatorPort::home, offset-corrects them using per-joint calibration data
     // supplied at construction, and overwrites ActuatorPort::home in place with the
-    // resulting absolute actuator-space command(s). Position-only, no velocity/effort/mode
-    // involvement, entirely separate from command/state.
+    // resulting absolute actuator-space command(s).
     virtual void home() = 0;
 };
 
