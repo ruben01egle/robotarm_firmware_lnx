@@ -53,7 +53,7 @@ Treat this as a working reference implementation to build on or adapt, not a pol
 - Per-actuator Coulomb + viscous friction compensation from the joints' URDF `<dynamics>`, converted to actuator space by the transmission and added to the torque sent to the drive — see [Friction compensation](#friction-compensation).
 - A software communication watchdog per actuator (consecutive-failure counter + exponential moving-average failure rate) that catches missed/degraded replies at the ros2_control level.
 - Optional per-cycle transport timing instrumentation (`TransportTiming`) that can be dumped to CSV for offline latency analysis.
-- Optional per-actuator diagnostic state interfaces (`hw_diagnostics`): rotor angle and the drive's position loop terms, e.g. for system identification.
+- Per-actuator state interfaces: rotor angle and the feedforward torque sent to the drive, plus optionally (`hw_diagnostics`) the drive's position loop terms, e.g. for system identification.
 - A one-time, non-standard startup routine that reads a secondary/output encoder register and uses it to directly set the moteus internal absolute position estimate (`MakeOutputExact`), bypassing the standard moteus homing flow — see [Non-standard secondary-encoder homing](#non-standard-secondary-encoder-homing).
 - Custom, from-scratch USB transport (`TransportUSB`) built specifically for the official mjbots fdcanusb adapter, designed for more deterministic, real-time-friendly cyclic operation than the stock moteus transport — see [Custom Transport Layer](#custom-transport-layer-experimental).
 
@@ -247,7 +247,7 @@ Read in `on_init()`. Both are only required once a joint declares a non-zero `<d
 
 | Name | Type | Default | Required | Meaning |
 |---|---|---|:---:|---|
-| `hw_diagnostics` | bool | `false` | No | Read in `on_init()`, because state interfaces are exported before `on_configure()`. Adds the [diagnostic state interfaces](#diagnostic-state-interfaces-hw_diagnostics) per actuator and extends the cyclic query by the registers they need. Changing it requires reloading the hardware component. |
+| `hw_diagnostics` | bool | `false` | No | Read in `on_init()`, because state interfaces are exported before `on_configure()`. Adds the [diagnostic state interfaces](#actuator-state-interfaces-and-diagnostics-hw_diagnostics) per actuator and extends the cyclic query by the registers they need. Changing it requires reloading the hardware component. |
 | `execution_mode` | string | `"auto"` | No | `"auto"` or `"strict_sequential"` selects blocking write-then-read-per-cycle behavior. `"pipelined"` selects fire-and-forget writes with replies collected on the following cycle. Any other value fails configuration. |
 | `time_transport` | bool | `false` | No | Enables `TransportTiming` instrumentation on `on_activate()`; a CSV timing log is written on `on_deactivate()`. |
 | `timeout_transport_us` | uint32 | `0` | Conditionally | Read/cycle timeout budget in microseconds. **Must be explicitly set to a non-zero value when `execution_mode` is `strict_sequential`** (configuration fails otherwise). In `pipelined` mode it may be left at `0`, but the code logs a warning that this can be problematic depending on the transport. |
@@ -258,19 +258,19 @@ Read in `on_init()`. Both are only required once a joint declares a non-zero `<d
 |---|---|---|:---:|---|
 | `transport.usb_device` | string | `"/dev/fdcanusb"` | No | Path to the serial device backing the fdcanusb-protocol USB-CAN adapter. |
 
-### Diagnostic state interfaces (`hw_diagnostics`)
+### Actuator state interfaces and diagnostics (`hw_diagnostics`)
 
-With `hw_diagnostics: true`, every **actuator** (not joint) exports five extra state interfaces, prefixed with the actuator name from the `<transmission>` (e.g. `axis2_motor/rotor_position`):
+Every **actuator** (not joint) exports state interfaces prefixed with the actuator name from the `<transmission>` (e.g. `axis2_motor/rotor_position`). `rotor_position` and `torque_ff` always, the position loop terms only with `hw_diagnostics: true`:
 
-| Interface | Unit | Source register | Meaning |
-|---|---|---|---|
-| `rotor_position` | rad | `kEncoder0Position` | Rotor angle within one rotor revolution (primary encoder) |
-| `pid_p` | Nm | `kPositionKp` | Proportional term of the drive's position loop |
-| `pid_i` | Nm | `kPositionKi` | Integral term |
-| `pid_d` | Nm | `kPositionKd` | Derivative term |
-| `torque_ff` | Nm | `kPositionFeedforward` | Feedforward torque as received by the drive |
+| Interface | Unit | Source | Exported | Meaning |
+|---|---|---|---|---|
+| `rotor_position` | rad | `kEncoder0Position` | always | Rotor angle within one rotor revolution (primary encoder) |
+| `torque_ff` | Nm | computed | always | Feedforward torque sent to the drive: controller torque + friction + ripple compensation, 0 in `IDLE` |
+| `pid_p` | Nm | `kPositionKp` | `hw_diagnostics` | Proportional term of the drive's position loop |
+| `pid_i` | Nm | `kPositionKi` | `hw_diagnostics` | Integral term |
+| `pid_d` | Nm | `kPositionKd` | `hw_diagnostics` | Derivative term |
 
-They are read as `int16` extra registers on every cycle's query (in ascending register order, which the moteus library requires) and are `NaN` if a register is missing from a reply. They are not part of the URDF, so `JointState` ignores them; they only show up in `dynamic_joint_states` of a broadcaster without an interface filter. The extra registers make every reply frame larger, so leave this off in normal operation.
+The registers are read as `int16` extra registers on every cycle's query (in ascending register order, which the moteus library requires) and are `NaN` if a register is missing from a reply. `torque_ff` is not read from the drive: it is the value `write()` computed, at full precision. A broadcaster runs between `read()` and `write()`, so it publishes the `torque_ff` of the previous cycle, the one in effect while the state of that cycle was measured. They are not part of the URDF, so `JointState` ignores them; they only show up in `dynamic_joint_states` of a broadcaster without an interface filter. The diagnostic registers make every reply frame larger, so leave `hw_diagnostics` off in normal operation.
 
 > Only `can_id`, `encoder_offset`, the URDF joint effort limit, (for `differential` transmissions) `joint1_encoder_actuator`/`joint2_encoder_actuator`, and (once a joint has friction) `friction_smoothing_velocity`/`friction_max_fraction` are verified as strictly required — everything else has a code-level default. All defaults above are taken directly from `MoteusInterface::on_init()` (`hw_diagnostics`), `MoteusInterface::read_ros_parameters()` and `TransportUSB::declare_and_read_parameters()`.
 
@@ -391,7 +391,7 @@ The velocity runs through the same joint-to-actuator conversion as the commands,
 - The clamp is applied after the joint-space `torque_ff` clamp, so the total torque can exceed the URDF effort limit by up to `friction_max_fraction`. Keep `servo.max_current_A` above that sum.
 - The compensation is added after everything a controller does: a controller's own torque scaling, rate limits and start ramps don't apply to it. A controller that ramps in from the measured torque starts from a torque that already contains the previous compensation: if its reference keeps moving during the ramp, the friction is counted twice, fading out until the ramp ends. With a holding reference (the default after activation) nothing is doubled, only the previous compensation fades out with the ramp.
 - A blocked joint with a moving reference gets up to `coulomb` pushed in the reference direction.
-- The `torque_ff` diagnostic state interface shows the feedforward torque the drive received, friction included.
+- The actuator `torque_ff` state interface shows the feedforward torque sent to the drive, friction included.
 - The MuJoCo hardware (`robotarm_mujoco_hardware`) accepts `friction_velocity` with the same claim rules but has no compensation.
 
 ### Watchdog and fault handling

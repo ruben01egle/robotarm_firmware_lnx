@@ -233,7 +233,6 @@ hardware_interface::CallbackReturn MoteusInterface::on_init(
     actuator_states_pid_p_.assign(num_actuators, std::numeric_limits<double>::quiet_NaN());
     actuator_states_pid_i_.assign(num_actuators, std::numeric_limits<double>::quiet_NaN());
     actuator_states_pid_d_.assign(num_actuators, std::numeric_limits<double>::quiet_NaN());
-    actuator_states_torque_ff_.assign(num_actuators, std::numeric_limits<double>::quiet_NaN());
 
     actuators_.resize(num_actuators);
     actuators_updated_.assign(num_actuators, false);
@@ -486,16 +485,16 @@ std::vector<hardware_interface::StateInterface> MoteusInterface::export_state_in
 
     // actuator space, not part of the URDF: JointState ignores them, they only show up in
     // dynamic_joint_states of a broadcaster without an interface filter
-    if (hw_diagnostics_)
+    for (size_t i = 0; i < actuators_.size(); ++i)
     {
-        for (size_t i = 0; i < actuators_.size(); ++i)
+        const auto& name = actuators_[i].name_;
+        state_interfaces.emplace_back(hardware_interface::StateInterface(name, HW_IF_ROTOR_POSITION, &actuator_states_rotor_position_[i]));
+        state_interfaces.emplace_back(hardware_interface::StateInterface(name, HW_IF_TORQUE_FF, &actuators_[i].commanded_torque_));
+        if (hw_diagnostics_)
         {
-            const auto& name = actuators_[i].name_;
-            state_interfaces.emplace_back(hardware_interface::StateInterface(name, HW_IF_ROTOR_POSITION, &actuator_states_rotor_position_[i]));
             state_interfaces.emplace_back(hardware_interface::StateInterface(name, HW_IF_PID_P, &actuator_states_pid_p_[i]));
             state_interfaces.emplace_back(hardware_interface::StateInterface(name, HW_IF_PID_I, &actuator_states_pid_i_[i]));
             state_interfaces.emplace_back(hardware_interface::StateInterface(name, HW_IF_PID_D, &actuator_states_pid_d_[i]));
-            state_interfaces.emplace_back(hardware_interface::StateInterface(name, HW_IF_TORQUE_FF, &actuator_states_torque_ff_[i]));
         }
     }
     return state_interfaces;
@@ -709,7 +708,6 @@ hardware_interface::return_type MoteusInterface::read(const rclcpp::Time &/*time
             actuator_states_pid_p_[i]     = get_extra_register_value(result, moteus::Register::kPositionKp).value_or(nan);
             actuator_states_pid_i_[i]     = get_extra_register_value(result, moteus::Register::kPositionKi).value_or(nan);
             actuator_states_pid_d_[i]     = get_extra_register_value(result, moteus::Register::kPositionKd).value_or(nan);
-            actuator_states_torque_ff_[i] = get_extra_register_value(result, moteus::Register::kPositionFeedforward).value_or(nan);
         }
     }
 
@@ -866,7 +864,7 @@ hardware_interface::CallbackReturn MoteusInterface::on_configure(const rclcpp_li
             moteus::Register::kPositionKp,
             moteus::Register::kPositionKi,
             moteus::Register::kPositionKd,
-            moteus::Register::kPositionFeedforward,
+            moteus::Register::kEncoder0Position,
         };
         for (size_t j = 0; j < std::size(diagnostic_registers); ++j)
         {

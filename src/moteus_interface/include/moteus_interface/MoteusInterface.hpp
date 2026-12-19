@@ -24,7 +24,7 @@ namespace moteus_interface
 constexpr char HW_IF_TORQUE_FF[] = "torque_ff";
 constexpr char HW_IF_FRICTION_VELOCITY[] = "friction_velocity";
 
-// hw_diagnostics state interfaces, exported per actuator (prefix = actuator name)
+// per actuator state interfaces (prefix = actuator name): rotor_position and torque_ff always, pid_* with hw_diagnostics
 constexpr char HW_IF_ROTOR_POSITION[] = "rotor_position";
 constexpr char HW_IF_PID_P[] = "pid_p";
 constexpr char HW_IF_PID_I[] = "pid_i";
@@ -236,12 +236,11 @@ private:
     std::vector<double> actuator_states_velocity_;
     std::vector<double> actuator_states_torque_;
 
-    // actuator state diagnostics (hw_diagnostics only), as reported by the drive
     std::vector<double> actuator_states_rotor_position_;    // encoder 0, rad within one rotor revolution
+    // hw_diagnostics only, as reported by the drive
     std::vector<double> actuator_states_pid_p_;             // position loop terms, Nm
     std::vector<double> actuator_states_pid_i_;
     std::vector<double> actuator_states_pid_d_;
-    std::vector<double> actuator_states_torque_ff_;         // feedforward torque the drive received, Nm
 
     std::vector<Joint> joints_;
     std::vector<std::unique_ptr<transmission::Transmission>> transmissions_;

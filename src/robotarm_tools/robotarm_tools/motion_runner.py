@@ -391,7 +391,7 @@ class MotionRunner:
         columns = summary['columns'] or []
         entry.update(status='complete', samples=summary['samples'], missed=summary['missed'], columns=columns)
         if self.manifest['hw_diagnostics'] is None:
-            self.manifest['hw_diagnostics'] = any(c.endswith('_rotor_position') for c in columns)
+            self.manifest['hw_diagnostics'] = any(c.endswith('_pid_p') for c in columns)
             if not self.manifest['hw_diagnostics']:
                 print('  WARNING: no drive diagnostics in the recording, is hw_diagnostics on?')
         if summary['missed']:

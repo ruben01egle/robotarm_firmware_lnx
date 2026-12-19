@@ -100,19 +100,21 @@ One row per broadcaster message:
 The columns are fixed by the first message, sorted by name. An interface missing from a later message is written
 as `nan`. Joint values are in joint space: rad, rad/s, Nm.
 
-With `hw_diagnostics: true` (`moteus_hardware_system` in `controllers.yaml`), there are additional
-per-actuator columns, prefixed with the actuator names from the URDF transmissions (`axis1_motor` …
-`axis4_motor`, `wrist_a`, `wrist_b`):
+There are additional per-actuator columns, prefixed with the actuator names from the URDF transmissions
+(`axis1_motor` … `axis4_motor`, `wrist_a`, `wrist_b`). `rotor_position` and `torque_ff` are always there, the
+`pid_*` columns only with `hw_diagnostics: true` (`moteus_hardware_system` in `controllers.yaml`):
 
 | Interface | Unit | |
 |---|---|---|
 | `rotor_position` | rad | rotor angle from the onboard encoder (encoder 0), within one rotor revolution `[0, 2π)`. Independent of homing. Electrical angle = `rotor_position * pole_pairs` |
+| `torque_ff` | Nm | feedforward torque sent to the drive: controller torque + friction + ripple compensation. The value of the previous cycle, the one in effect while the row's state was measured |
 | `pid_p`, `pid_i`, `pid_d` | Nm | proportional, integral and derivative term of the drive's position loop |
-| `torque_ff` | Nm | feedforward torque the drive received |
 
 They are actuator values: for the wrist, `wrist_a`/`wrist_b` are the two motors, not `axis5`/`axis6`. The torques
-are in Nm at the drive's output, like the torque the drive reports for `effort`. All are int16 in the reply: 0.01 Nm
-for the torques, 0.0001 rev for the rotor angle. In torque mode (`effort` interface) `pid_p` and `pid_d` are 0.
+are in Nm at the drive's output, like the torque the drive reports for `effort`. The drive registers are int16 in
+the reply: 0.01 Nm for the `pid_*` torques, 0.0001 rev for the rotor angle. `torque_ff` is computed by the interface,
+at full precision (runs recorded before this change hold the drive's register, 0.01 Nm). In torque mode (`effort`
+interface) `pid_p` and `pid_d` are 0.
 
 `hw_diagnostics` is read when the hardware component is initialized: changing it needs a restart of the bringup,
 not only a reconfigure.

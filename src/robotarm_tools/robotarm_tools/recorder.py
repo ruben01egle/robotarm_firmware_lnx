@@ -2,8 +2,9 @@
 Record every message of a joint state broadcaster's dynamic_joint_states to a csv.
 
 Activates the broadcaster through the controller manager (loads and configures it first if needed), records
-until stopped and deactivates it again, unless it was already active before. With hw_diagnostics on, the
-moteus drive diagnostics are in there as well. See README.md for usage and the csv layout.
+until stopped and deactivates it again, unless it was already active before. Includes the per actuator rotor
+angle and feedforward torque, with hw_diagnostics on also the drive's position loop terms. See README.md for usage
+and the csv layout.
 """
 
 import argparse
