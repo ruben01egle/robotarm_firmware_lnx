@@ -24,7 +24,7 @@ setup(
     maintainer='root',
     maintainer_email='ruben01egle@gmail.com',
     description='MuJoCo simulation of the robotarm',
-    license='TODO: License declaration',
+    license='MIT',
     extras_require={
         'test': [
             'pytest',

@@ -21,7 +21,7 @@ setup(
     maintainer='root',
     maintainer_email='ruben01egle@gmail.com',
     description='Launch robotarm control software',
-    license='Apache-2.0',
+    license='MIT',
     extras_require={
         'test': [
             'pytest',

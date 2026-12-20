@@ -5,7 +5,7 @@
   <version>0.0.0</version>
   <description>TODO: Package description</description>
   <maintainer email="ruben01egle@gmail.com">root</maintainer>
-  <license>TODO: License declaration</license>
+  <license>MIT</license>
 
   <depend>controller_manager</depend>
   <depend>robot_state_publisher</depend>

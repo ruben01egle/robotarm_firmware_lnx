@@ -3,7 +3,7 @@
 Snapshot of the task space inertia `Λ(q)` at the TCP of the MuJoCo model, used to decide on mass-adaptive
 damping for the `cartesian_impedance_controller`. Decided and implemented: the full law (double
 diagonalization) with one `cartesian_damping_ratio`, see background H of the
-[controller README](../../src/robotarm_controllers/README.md#background-h-damping-from-a-damping-ratio) and the
+[controller README](../../src/robotarm_controllers/THEORY.md#background-h-damping-from-a-damping-ratio) and the
 [theory notes](../cartesian_impedance/README.md#8-damping-from-a-damping-ratio). Sampled 2026-10-14 from
 [`task_space_inertia_sampling.py`](task_space_inertia_sampling.py), with the gains of the
 `cartesian_impedance_controller` in `controllers.yaml` at that time (`cartesian_damping` was the constant diagonal
@@ -228,7 +228,7 @@ python3 docs/dynamics/task_space_inertia_sampling.py --zeta 1.1 --armature-error
 ```
 
 The armature comes from the URDF `<armature>` (placeholders 0 until measured). The results above were made
-with the estimates of [README.md](README.md#armature-used), pass them with
+with the estimates of [README.md](README.md#armature-estimates), pass them with
 `--armature axis1=6.48e-3 axis2=0.162 axis3=2.36e-2 axis4=2.88e-3 axis5=7.2e-4 axis6=7.2e-4`.
 
 `--zeta` defaults to `cartesian_damping_ratio` from the yaml, `--constant-damping` (6 values) sets the constant `D`

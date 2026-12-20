@@ -1,0 +1,1474 @@
+# robotarm_controllers: theory and internals
+
+How the controllers in [README.md](README.md) work: one control cycle, the math behind each step, and the realtime rules. Usage, parameters and safety behaviour are in the README.
+
+- [CartesianJogController](#cartesianjogcontroller)
+- [JointStreamController](#jointstreamcontroller)
+- [CartesianImpedanceController](#cartesianimpedancecontroller)
+
+## CartesianJogController
+
+### Overview of one control cycle
+
+```
+ jog:        twist_cmds ─► [pre-scaling: scale the target twist] ───────► Ruckig (velocity mode)
+ increment:  increment_cmds ─► Σ steps ─► [pre-scaling: scale max_velocity] ─► Ruckig (position mode)
+                                                                                │ dx_ff (smooth)
+                    x_ref ⊖ FK(q_cmd) ─► Kp, clamp ─► dx_corr                   │
+                                                          └──────► (+) ◄────────┘
+                                                                    │ dx_cmd
+                                                    J⁺(q_cmd) ──►  dq_cmd ─► [post-scaling s] ─►
+                                       q_cmd += dq_cmd·dt ─► [hard position clamp] ─► hardware
+                                       x_ref ⊕= s·J·J⁺·dx_ff·dt
+```
+
+The controller has two modes, *jog* and *increment*. They share the whole cycle; where they
+differ, the step has one path per mode, so the flow of information is always the same.
+
+In code order (`update()` in [src/CartesianJogController.cpp](src/CartesianJogController.cpp)):
+
+1. **Commands.** Take the latest twist (already clamped in the callback) and the pending increment
+   steps from their realtime boxes.
+   - *jog:* adopt a new twist (stamped with `time`), otherwise run the **watchdog** (zero a non-zero
+     twist older than 250 ms). Steps while idle start an increment run.
+   - *increment:* a new twist ends the run and is adopted.
+2. Read the joint state (best effort) and run the **tracking check** $\lvert q_{cmd} - q_{meas}\rvert$.
+3. Compute $J^+$ and $J$ at $q_{cmd}$.
+4. **Frame** $F$ of this cycle: the twist frame (jog) or the run's frame (increment).
+5. **Pre-scaling**, then write Ruckig's input.
+   - *jog:* rotate the target into base, predict $\dot q_{pred} = J^+ R_{base,F}\,\dot x_{target}$,
+     compute the joint velocity factor and the one-sided position limit factor, and scale the
+     target twist (still in $F$) by their minimum. If $F$ changed, Ruckig's state is rotated into
+     the new frame.
+   - *increment:* add the new steps to the target position, predict the worst case joint velocity
+     over all *corners* ([background 7](#background-7-incremental-moves)) and scale Ruckig's
+     `max_velocity` by the factor. Abort the run if the factor drops below 0.01.
+6. **Ruckig** runs in $F$. The output is rotated into base: the feedforward twist $\dot x_{ff}$.
+   *increment:* `Finished` ends the run. Everything from here on is in base and the same for both
+   modes.
+7. **Drift correction:** pose error between `x_ref` and $FK(q_{cmd})$, times gain, norm clamped.
+8. $\dot q_{cmd} = J^+(\dot x_{ff} + \dot x_{corr})$, then the **post-scaling** factor $s$ as a backstop.
+9. Integrate $q_{cmd}$, advance `x_ref` by the realized feedforward $s\,J J^+ \dot x_{ff}$.
+10. Hard clamp $q_{cmd}$ to the joint position limits (backstop).
+11. Advance Ruckig's state (`pass_to_input`, or re-sync if $s<1$, including the position step).
+12. Write $q_{cmd}$ and $\dot q_{cmd}$ to the command interfaces, chained also $\ddot q_{cmd}$
+    (computed in step 8 as the difference to the previous $\dot q_{cmd}$).
+
+The following sections explain each of these steps.
+
+### Background 1: twists, frames and the Jacobian
+
+A **twist** $\dot x = [v^T\ \omega^T]^T \in \mathbb{R}^6$ only has meaning once you fix two things:
+
+1. the **frame** its components are expressed in (base or tool), and
+2. the **reference point** whose linear velocity $v$ is (the angular velocity $\omega$ is the
+   same for every point of a rigid body).
+
+The geometric Jacobian of `robotarm_rbd` (`RobotarmRbd::calculate_jacobian`) is built column by
+column for revolute joints:
+
+$$
+J_i = \begin{bmatrix} z_i \times (p_{tcp} - p_i) \\ z_i \end{bmatrix}
+$$
+
+with the joint axis $z_i$ and joint origin $p_i$ in base coordinates. So
+$\dot x = J(q)\,\dot q$ is **the velocity of the TCP origin and the angular velocity, both in base
+coordinates** (Pinocchio calls this `LOCAL_WORLD_ALIGNED`). This is the natural choice for jogging:
+"rotate about z" rotates the tool **about the TCP**, not about the base origin.
+
+The commanded twist has to use the same convention:
+
+- **Tool-frame jogging**: rotate the twist into base axes,
+  $v_{base} = R\,v_{tool}$, $\omega_{base} = R\,\omega_{tool}$, with $R$ the TCP orientation. Only
+  the axes change, the reference point stays the TCP. Where exactly this rotation happens matters
+  for smoothness, see [Ruckig in the commanded frame](#ruckig-in-the-commanded-frame).
+- **Another reference point** $p$: the linear part changes, the angular part doesn't:
+  $v_{tcp} = v_p + \omega \times (p_{tcp} - p)$.
+
+If the reference point is wrong, rotating "in place" makes the TCP orbit around some other point.
+
+### Background 2: the damped pseudoinverse
+
+To get joint velocities from a twist, $J$ has to be inverted. $J$ is $6\times n$ and becomes
+ill-conditioned near singularities, so the controller uses **damped least squares** (DLS):
+
+$$
+\dot q = \arg\min_{\dot q}\ \lVert J\dot q - \dot x\rVert^2 + \lambda^2\lVert \dot q\rVert^2
+\quad\Rightarrow\quad
+J^+ = (J^TJ + \lambda^2 I)^{-1}J^T
+$$
+
+(computed with an LDLT factorization in `calculate_jacobian_inverse`).
+
+The singular value decomposition $J = U\Sigma V^T$ shows what the damping does:
+
+$$
+J^+ = V\,\mathrm{diag}\!\left(\frac{\sigma_i}{\sigma_i^2+\lambda^2}\right)U^T,
+\qquad
+J J^+ = U\,\mathrm{diag}\!\left(\frac{\sigma_i^2}{\sigma_i^2+\lambda^2}\right)U^T
+$$
+
+- For $\sigma_i \gg \lambda$ the factor is $\approx 1/\sigma_i$: it behaves like the true inverse.
+- For $\sigma_i \to 0$ (singularity) the factor goes to $0$ instead of $\infty$, so joint velocities
+  stay bounded. In return, motion along that direction is suppressed.
+- $J J^+ \neq I$: **the twist actually realized is $J J^+\dot x$**, slightly attenuated in every
+  direction by $\sigma_i^2/(\sigma_i^2+\lambda^2)$. Far from singularities ($\sigma \sim 0.3$–$1$,
+  $\lambda = 0.01$) that's $10^{-4}$–$10^{-3}$, negligible. As $\sigma \to \lambda$ it becomes
+  substantial.
+
+This "realized twist" $J J^+ \dot x$ becomes central in
+[background 6](#background-6-closing-the-loop-x_ref-and-drift-correction).
+
+Constant $\lambda$ is a compromise: it costs a little accuracy everywhere and still damps only
+moderately near singularities. **Adaptive damping** (on the roadmap) removes that compromise,
+e.g. with
+
+$$
+\lambda^2 = \begin{cases} \lambda_0^2\left(1 - (\sigma_{min}/\varepsilon)^2\right) & \sigma_{min} < \varepsilon \\ 0 & \text{otherwise} \end{cases}
+$$
+
+That gives the exact pseudoinverse away from singularities and damping only close to them. It needs
+$\sigma_{min}$, so one SVD per cycle, which takes microseconds at $6\times6$.
+
+### Background 3: orientation, integration and error
+
+Position behaves like a vector: integrate by adding, compute the error by subtracting. Orientation
+doesn't, and this is where velocity-level Cartesian control usually goes wrong.
+
+**$\omega$ isn't the derivative of any three angles.** Integrating $\omega$ componentwise into
+roll-pitch-yaw (or any Euler angles) is wrong as soon as you rotate about more than one axis.
+Rotations have to be composed:
+
+$$
+R_{k+1} = \exp\!\big([\omega\,\Delta t]_\times\big)\,R_k
+$$
+
+$\exp([\phi]_\times)$ is the rotation by the angle $\lVert\phi\rVert$ about the axis
+$\phi/\lVert\phi\rVert$ (axis-angle, Rodrigues). In code:
+
+```cpp
+Eigen::Vector3d rot = omega * dt;                                 // rotation vector
+R = Eigen::AngleAxisd(rot.norm(), rot.normalized()) * R;          // left-multiply
+```
+
+- **Left vs right multiplication:** $R$ maps tool coordinates to base coordinates.
+  $R_\Delta R$ rotates about an axis given in **base** coordinates; $R R_\Delta$ about an axis
+  given in **tool** coordinates. $\omega$ comes from the Jacobian in base coordinates, so the
+  increment goes on the left. (For example, with the tool pointing down, "spin about base z"
+  and "spin about tool z" turn in opposite directions.)
+- **Zero rotation:** `normalized()` of a zero vector returns the zero vector (Eigen ≥ 3.3), and
+  `AngleAxisd(0, ·)` is the identity, so no special case is needed.
+- **Don't use `Isometry3d::prerotate`.** It left-multiplies the *whole* transform, so it
+  would also rotate the translation about the base origin.
+
+**Orientation error.** The rotation that takes the current orientation to the reference is
+
+$$
+R_{err} = R_{ref}\,R_{cur}^T \quad\text{(expressed in base, matching } \omega\text{)},
+$$
+
+and its **log map** gives a 3-vector, axis times angle:
+
+$$
+e_{rot} = \theta\,u, \qquad (\theta, u) = \text{axis-angle of } R_{err}
+$$
+
+`Eigen::AngleAxisd(R_err)` computes it exactly for $\theta \in [0,\pi]$. $e_{rot}$ points along the
+axis to rotate about and its length is how far off you are, so $K_p e_{rot}$ is directly a valid
+angular velocity. Subtracting RPY angles would break at wraparound (179° → −179°), at gimbal lock,
+and because RPY differences aren't vectors in the frame of $\omega$.
+
+The two operations mirror each other:
+- **error:** rotation matrix → `AngleAxisd` → vector $\theta u$ (log)
+- **update:** vector $\omega\Delta t$ → `AngleAxisd` → rotation matrix (exp)
+
+Translation and rotation are integrated **separately** ("translate the TCP linearly, rotate about
+the TCP"). The full $SE(3)$ exponential of a twist would produce a screw motion (a helix), which
+isn't what an operator expects from a jog.
+
+### Background 4: smooth motion with Ruckig
+
+[Ruckig](https://github.com/pantor/ruckig) is an **online trajectory generator**. Given the current
+kinematic state, a target state and limits, it computes the time-optimal jerk-limited trajectory
+each cycle and returns the next sample. The target can change at any time, and it just replans from
+where it is, in microseconds.
+
+The controller runs one **6-DOF Ruckig in velocity mode on the twist**:
+
+```cpp
+ruckig_input_.control_interface = ruckig::ControlInterface::Velocity;
+ruckig_input_.synchronization   = ruckig::Synchronization::None;
+// DOF 0..2: linear limits, DOF 3..5: angular limits
+```
+
+Each cycle:
+
+```cpp
+input.target_velocity = scaled operator twist;   // write unconditionally
+ruckig_.update(input, output);                   // replans only if the input changed
+dx_ff = output.new_velocity;                     // smooth twist
+output.pass_to_input(input);                     // its own output becomes the next current state
+```
+
+Points that matter:
+
+- **Feed back Ruckig's own output, not measurements.** Measured state is noisy. Feeding it back
+  makes Ruckig replan every cycle and jitter. Ruckig's state is the *intent*. Measured state is used
+  only for seeding and safety checks.
+- **`pass_to_input` copies only the current state.** Targets, limits and modes stay untouched, so
+  you don't need any change detection: Ruckig compares the input with the last call by itself.
+- **Velocity mode ignores the position fields** and **ignores `max_velocity`**
+  (`ControlInterface::Velocity: "Ignores the current position, target position, and velocity
+  limits"`). The velocity limit is enforced by clamping the twist *before* Ruckig. Only
+  acceleration and jerk limits are active. `max_position`/`min_position` only work in Ruckig Pro.
+- **Angular "positions" mean nothing.** Ruckig would integrate $\omega$ componentwise, which is the
+  wrong integration from background 3. Only `new_velocity` is used, and the pose lives in `x_ref`.
+- **Synchronization `None`:** each axis is its own slider and ramps at its own maximum rate. `Time`
+  (all DOFs finish together) would slow fast axes down and couple them: nudging x would replan y. A
+  direction-preserving straight line in velocity space would be `Phase`, not `Time`. That's the
+  right choice for direction-type inputs (spacemouse), not for per-axis sliders. Increments use
+  `None` as well, see [background 7](#synchronization-none-not-phase).
+- Limits are **per DOF**: a diagonal xyz jog can reach $\sqrt{3}\times$ the per-axis speed.
+
+#### Ruckig in the commanded frame
+
+Ruckig runs in the frame of the current command ($F$ = base or tool), not always in base. Its
+output is rotated into base afterwards with $R_{base,F}$ (identity for base, `x_ref.linear()` for
+tool, both at the start of the cycle):
+
+```cpp
+dx_ff = R_base_F * output.new_velocity;          // linear and angular half separately
+```
+
+Why not rotate the tool twist into base *before* Ruckig? A constant tool-frame twist with
+translation **and** rotation is a screw motion: in base its linear part keeps turning ($\dot v_{base}
+= \omega \times v_{base}$). Ruckig only sees the current target and chases it, so the velocity
+trails slightly behind the target (about $a^2/2j$, roughly 0.15° at the default limits). In the
+commanded frame the target is constant, Ruckig sits exactly on it, and the rotation into base is
+applied exactly. It also keeps the per-axis limits and the synchronization on the axes the operator
+actually moves.
+
+The scaling factors are computed in base (the Jacobian is in base) but are scalars, and a scalar
+times a twist is the same in every frame. So only the *prediction* uses the rotated twist; the
+target handed to Ruckig stays in $F$. The `s < 1` re-sync and `pass_to_input` work in $F$ unchanged.
+
+**Frame switch.** When a command arrives in a different frame than Ruckig's state, the state is
+rotated into the new frame before the update, with $R_{new,old} = R$ (tool → base) or $R^T$
+(base → tool):
+
+```cpp
+current_velocity     = R_new_old * current_velocity;      // linear and angular half separately
+current_acceleration = R_new_old * current_acceleration;
+```
+
+The velocity is exact (a snapshot, just new coordinates). The acceleration isn't quite: Ruckig's
+acceleration is the derivative of its velocity *coordinates*, and the tool frame turns. With
+$v_{base} = R\,v_{tool}$ and $\dot R = R\,[\omega_{tool}]_\times$:
+
+$$
+\dot v_{tool} = R^T a_{base} - \omega_{tool}\times v_{tool}
+$$
+
+The $\omega \times v$ term is dropped. This is a jump of $\lvert\omega\rvert\lvert v\rvert$ in the
+starting acceleration of the next plan (0.05 m/s² at the default limits, a tenth of the
+acceleration limit), only when switching while translating *and* rotating. The angular part is
+exact ($\omega \times \omega = 0$). With jog sliders that snap back to zero, switches usually happen
+at rest, where nothing is rotated at all.
+
+#### What smooth Cartesian motion does *not* guarantee in joint space
+
+Ruckig bounds $\ddot x$ and $\dddot x$. The joints see
+
+$$
+\dot x = J\dot q
+\;\Rightarrow\;
+\ddot x = J\ddot q + \dot J\dot q
+\;\Rightarrow\;
+\ddot q = J^+(\ddot x - \dot J\dot q)
+$$
+
+So joint acceleration isn't just $J^+\ddot x$. Even constant Cartesian velocity needs nonzero joint
+acceleration, because $J$ changes along the path ($\dot J \dot q \neq 0$). Jerk adds further terms
+in $\ddot J$. **Cartesian jerk limits do not imply joint jerk limits**, especially where $J^+$ is
+large (near singularities).
+
+Why the controller accepts this:
+
+- Away from singularities $J$ changes slowly. A smooth twist gives smooth $\dot q$, and joint
+  accelerations stay roughly at $J^+\ddot x$, bounded and moderate. With Cartesian limits well
+  below the arm's capabilities, this is enough for hand jogging.
+- **You can't clip joint acceleration like velocity.** $\ddot q$, $\dot q$ and $q$ are linked by
+  integration. Limiting $\ddot q$ consistently *is* trajectory generation, i.e. a second Ruckig in
+  joint space. When that one hits its limits, it **bends the Cartesian path**, and the drift
+  correction only pulls it back afterwards. So it wasn't adopted. The rest of the problem is
+  handled at the source: slow down where $J^+$ amplifies (velocity pre-scaling, singularity scaling
+  on the roadmap).
+- Joint acceleration can be monitored by finite-differencing the *commanded* velocity,
+  $(\dot q_{cmd,k} - \dot q_{cmd,k-1})/\Delta t$. That's noise-free and includes every scaling and
+  correction.
+
+### Background 5: limiting without breaking smoothness
+
+The key observation:
+
+> **Anything changed on the target twist *before* Ruckig gets ramped smoothly. Anything changed
+> *after* Ruckig causes steps.**
+
+So all *predictable, gradual* limits act on Ruckig's target, and the limiter after Ruckig is only a
+backstop.
+
+#### Pre-scaling (before Ruckig)
+
+One extra matrix-vector product per cycle predicts the joint velocities the operator's twist would
+need right now:
+
+$$
+\dot q_{pred} = J^+(q_{cmd})\,\dot x_{target}
+$$
+
+**Joint velocity factor:**
+
+$$
+s_{vel} = \min\!\Big(1,\ \min_i \frac{\dot q_{max,i}}{\lvert\dot q_{pred,i}\rvert}\Big)
+$$
+
+**One-sided position limit factor.** The sign of $\dot q_{pred,i}$ tells which limit joint $i$ is
+heading towards. Let $d_i$ be the distance to *that* limit minus `joint_limit_margin`. The allowed
+speed ramps down linearly inside the zone:
+
+$$
+\dot q_{allowed,i} = \dot q_{max,i}\cdot \mathrm{clamp}\!\left(\frac{d_i}{\text{zone}},\,0,\,1\right),
+\qquad
+s_{pos} = \min_i \frac{\dot q_{allowed,i}}{\lvert\dot q_{pred,i}\rvert}
+$$
+
+Moving *away* from a limit measures the distance to the opposite limit, so it's unrestricted. Joints
+without position limits (`max <= min` in the model, e.g. continuous) are skipped.
+
+The target is then scaled as a whole:
+
+$$
+\dot x_{target} \leftarrow \min(s_{vel}, s_{pos})\cdot\dot x_{target}
+$$
+
+- **Direction is preserved**: all six components are scaled by the same factor, so the TCP
+  stays on its straight line and only gets slower. One joint near its limit slows the whole motion,
+  which is intended.
+- Ruckig sees its target velocity decrease gradually and **decelerates with its normal jerk
+  limits**.
+- $J$ changes very little from one cycle to the next, so the prediction is accurate.
+
+Example: jogging x at 0.1 m/s towards a stretched pose. If joint 2 would need 2.0 rad/s against a
+1.5 rad/s limit, then $s = 0.75$ and the target becomes 0.075 m/s. The arm slows down smoothly while
+J worsens, instead of being clipped.
+
+This approach was chosen over deriving Cartesian limits from the kinematic chain analytically. That
+derivation is pose-dependent and gets out of hand quickly, while the per-cycle prediction only asks
+*"from here, would this twist be too fast?"*.
+
+#### Post-scaling (after Ruckig, backstop)
+
+$$
+\dot q_{cmd} = J^+(\dot x_{ff} + \dot x_{corr}),\qquad
+s = \min\!\Big(1,\ \min_i \frac{\dot q_{max,i}}{\lvert\dot q_{cmd,i}\rvert}\Big),\qquad
+\dot q_{cmd} \leftarrow s\,\dot q_{cmd}
+$$
+
+In normal operation $s = 1$. It only triggers when Ruckig's output differs from the scaled target:
+
+1. **Ruckig lags a falling target.** When approaching a singularity quickly, $s_{vel}$ drops faster
+   than the Cartesian acceleration limit allows Ruckig to decelerate.
+2. **The correction twist** is added after Ruckig and wasn't part of the prediction.
+3. **Ramp between two twists** with `Synchronization::None`: the intermediate twist lies in the
+   box spanned by start and target, not on the line between them, and its $J^+$-image can exceed a
+   limit that neither end exceeds.
+
+Why clamp in software when the drives have limiters anyway: **consistency of $q_{cmd}$**. If the
+drive silently limited velocity while the controller integrated the unlimited value, $q_{cmd}$
+would run ahead of the real arm. FK, the correction and the Jacobian would then refer to a pose the
+arm isn't in, and the drive would jump when the limit releases. Clamping in software keeps
+$q_{cmd}$ executable.
+
+When $s < 1$, Ruckig's state is **re-synced** to what was actually executed:
+
+```cpp
+current_velocity     = s * new_velocity;
+current_acceleration = s * new_acceleration;
+```
+
+Otherwise Ruckig would think it's at full speed while the arm crawls, and the speed would jump back
+without a ramp when the limit releases. The acceleration is an approximation: with
+$v_{real} = s(t)\,v_{ff}(t)$ the true value is $s\,a_{ff} + \dot s\,v_{ff}$, and the $\dot s$ term
+is dropped. That's acceptable, because it's only the starting state of the next plan. It's
+plausible, has the right direction and stays within limits ($s\le 1$). The exact value would need a
+finite difference across a step, which explodes. Jerk isn't part of Ruckig's state: every new plan
+starts with zero jerk.
+
+#### Hard position clamp (backstop)
+
+After integration, $q_{cmd}$ is clamped to `[min, max]` and the clamped joint's velocity command is
+set to 0. With a properly sized `joint_limit_zone`, this never triggers (it logs a warning when it
+does). A known limitation: the clamp isn't reflected in `x_ref`, so the drift correction pushes
+against it while it's active, bounded by `max_correction_*`.
+
+### Background 6: closing the loop, x_ref and drift correction
+
+#### Why open-loop integration drifts
+
+Plain velocity-level IK, $q \mathrel{+}= J^+\dot x\,\Delta t$, is open loop. Each step is slightly
+wrong:
+
+- **Linearization**: $J$ is treated as constant over $\Delta t$; the true motion is $FK(q+\dot q\Delta t) - FK(q)$.
+- **DLS damping**: $J J^+ \neq I$ (background 2).
+- **Scaling and clamping**: the joints don't do the full twist.
+
+These errors add up. Jogging pure x for 30 cm ends a few mm off in y and slightly tilted, and
+nothing notices.
+
+#### Which state lives where
+
+| Quantity | Space | Source | Role |
+|---|---|---|---|
+| $q_{cmd}$ | joint | **integrated** $q_{cmd} \mathrel{+}= \dot q_{cmd}\Delta t$ | master state: commanded, used for $J$ and FK |
+| current TCP pose | Cartesian | **computed** each cycle, $FK(q_{cmd})$ | actual side of the error |
+| `x_ref` | Cartesian | **integrated** from the feedforward | reference side of the error |
+| $q_{meas}$, $\dot q_{meas}$ | joint | **measured** | seeding on activate, tracking check |
+
+- The current Cartesian pose is never integrated separately. Two integrated states describing the
+  same thing would drift apart, which is exactly the error to be measured. FK is exact and cheap.
+- The loop is closed on **$q_{cmd}$, not on measurements**. It only corrects kinematic integration
+  error. Closing on encoder values would fight the drives' own position loops and inject noise.
+- The error has to be measured in **Cartesian space with FK**. The error is *created* in the
+  Cartesian → joint conversion, and only the forward direction is exact and unique. A joint space
+  reference would need IK, which the whole Jacobian approach exists to avoid.
+
+#### The correction
+
+With both sides at the same time step $k$ (the error is computed **before** `x_ref` advances,
+otherwise the feedforward would be commanded twice):
+
+$$
+e = \begin{bmatrix} p_{ref} - p(q_{cmd}) \\ \log\!\big(R_{ref}R(q_{cmd})^T\big) \end{bmatrix},
+\qquad
+\dot x_{corr} = \begin{bmatrix} \mathrm{clamp}_{\lVert\cdot\rVert}(K_{p,lin}\,e_{lin},\ c_{lin}) \\ \mathrm{clamp}_{\lVert\cdot\rVert}(K_{p,ang}\,e_{rot},\ c_{ang}) \end{bmatrix}
+$$
+
+$$
+\dot x_{cmd} = \dot x_{ff} + \dot x_{corr}
+$$
+
+- **Discrete stability:** the error shrinks by about a factor of $(1 - K_p\Delta t)$ per cycle.
+  For $K_p\Delta t \ge 1$ it overshoots every cycle and oscillates, so configuration rejects it. The
+  correction only removes small linearization errors, so 10–20 1/s is plenty.
+- **The norm clamp** (not per component, which would change the direction) keeps the correction
+  a gentle nudge (≈10 % of jog speed). It never drives the arm on its own.
+- The correction goes in **before the post-scaling**, so the backstop sees the full joint velocity.
+- **The correction is never added to `x_ref`**: the reference would chase its own correction, and
+  the error would never shrink.
+- When the twist is zero, `x_ref` stands still and the correction holds the pose exactly, with no
+  creep.
+
+#### How x_ref advances, and why it changed
+
+**First version:** $x_{ref} \mathrel{\oplus}= s\,\dot x_{ff}\,\Delta t$, the reference follows the
+commanded feedforward, reduced only by the post-scaling factor.
+
+This failed in tests. Near singularities, or when commanding past the edge of the workspace, the
+arm physically can't follow $\dot x_{ff}$, but `x_ref` kept moving. The error grew without bound
+(**windup**), and the correction, clamped but persistent, pulled the arm in strange directions as
+it tried to chase an unreachable reference. Anti-windup patches only treated the symptom.
+
+**Current version:** advance `x_ref` by the twist the joint command **actually realizes**:
+
+$$
+\dot q_{ff} = s\,J^+\dot x_{ff}, \qquad
+x_{ref} \mathrel{\oplus}= J\,\dot q_{ff}\,\Delta t = s\,J J^+\dot x_{ff}\,\Delta t
+$$
+
+($\oplus$: translation added, rotation composed from the left via exp, background 3)
+
+With the SVD from background 2, $J J^+ = U\,\mathrm{diag}(\sigma_i^2/(\sigma_i^2+\lambda^2))\,U^T$ is
+a **soft projection onto the directions the arm can currently move in**. That splits the error
+sources cleanly:
+
+| Error source | First version | Current version |
+|---|---|---|
+| Unreachable directions (singularity, workspace edge) | accumulates in `x_ref` → windup | never enters `x_ref` |
+| DLS damping error ($J J^+ \neq I$) | corrected | not tracked anymore |
+| Linearization drift ($J$ changes within $\Delta t$) | corrected | **still corrected** |
+| Scaling ($s<1$) | represented via $s$ | represented via $s$ |
+
+What this buys and what it costs:
+
+- **No windup, by construction.** `x_ref` only moves where the joints move, so there's no state
+  that can run away and nothing to anti-windup. Pushing outward at full reach removes the radial
+  component; `x_ref` stays put, nothing pulls, and moving back works immediately.
+- **The drift correction keeps its real job.** $J\dot q\Delta t$ vs. the true FK step is second
+  order, small, but cumulative over long jogs (especially orientation). That's corrected.
+- **Cost: the DLS error is no longer corrected.** The TCP follows $J J^+\dot x_{ff}$ instead of
+  $\dot x_{ff}$: a little slower and minimally off direction, scaled by
+  $\sigma_i^2/(\sigma_i^2+\lambda^2)$. This isn't drift: the pose doesn't move away from `x_ref`.
+  `x_ref` itself just tracks the command slightly less exactly. Far from singularities that's
+  0.01–0.1 % and unnoticeable. Adaptive damping (background 2) brings it to zero there.
+- $J$ and $J^+$ are both evaluated at $q_{cmd}$ in the same cycle, so the projection is consistent
+  with the joint command.
+- Ruckig is **not** re-synced to the realized twist. It keeps the operator's smoothed intent;
+  syncing it would make jogging at the workspace edge feel sticky.
+
+### Background 7: incremental moves
+
+An increment ("move 1 mm along x") is a position goal, while everything so far works with
+velocities. The tempting designs bring a lot of extra machinery. The one used here needs almost
+none, because it reuses the jog pipeline and only changes **what goes into Ruckig**.
+
+#### The idea: a second input to the same Ruckig
+
+| | Jog mode | Increment mode |
+|---|---|---|
+| Ruckig `control_interface` | `Velocity` | `Position` |
+| Input | `target_velocity = scaled twist` | `target_position += step` per click |
+| Ruckig state | own output (`pass_to_input`) | own output (`pass_to_input`) |
+| Used downstream | `new_velocity` only | `new_velocity` only |
+| Pre-scaling acts on | the target twist | `max_velocity` |
+| Everything after Ruckig | identical | identical |
+
+Downstream nothing knows that an increment is running: $\dot x_{ff}$ is Ruckig's `new_velocity`,
+rotated into base, exactly as while jogging. Ruckig's positions never leave Ruckig. They are only
+bookkeeping for the run:
+
+- they count **from the start of the run**: `current_position = 0`, `target_position = 0` when it
+  starts (velocity mode keeps integrating a position nobody uses, so it has to be reset),
+- clicks add up in `target_position`,
+- `target_position − current_position` is what's left of the run (used for the pre-scaling),
+- `Finished` tells when the run is done.
+
+**Why the distance comes out right.** Ruckig plans a velocity profile from rest to rest whose
+integral is the step. The controller integrates exactly that velocity into `q_cmd` and `x_ref`.
+Ruckig integrates exactly, the controller per cycle as $\sum v_k\,\Delta t$ with the velocity at the
+end of each cycle. Because the profile starts and ends at $v = 0$, that sum equals the trapezoidal
+rule, whose error is $\propto \Delta t^2\,(a_{end} - a_{start}) = 0$. 1 mm stays 1 mm to far below
+a µm.
+
+#### Why Ruckig is fed only its own state
+
+The obvious alternative is to close a loop around Ruckig: keep a goal pose `x_goal` and recompute
+Ruckig's current position from `x_ref` every cycle ("how far is the arm really from the goal?").
+That's exact, but it was rejected, because every problem the arm has leaks into Ruckig:
+
+- when the arm can't follow (singularity, workspace edge), Ruckig's position stands still and
+  `Finished` never comes, so a stuck detection with timeouts or progress checks is needed,
+- Ruckig's velocity keeps "cruising" in a direction nothing moves in (a phantom velocity), which
+  must be cleaned up before handing over to jogging,
+- Ruckig replans every cycle, so its planned duration is useless as a deadline.
+
+Feeding Ruckig only its own output (its **intent**) makes all of that disappear, and it's the same
+philosophy as jog mode ([background 6](#background-6-closing-the-loop-x_ref-and-drift-correction)):
+Ruckig holds the intent, `x_ref` follows what is realized, and what the arm can't do simply isn't
+done, without windup. `Finished` is then guaranteed: every plan reaches the target, lower limits
+only make it later. The price is the same as while jogging: near singularities the arm falls short
+of the step by what $J J^+$ swallows.
+
+#### Getting the steps into the realtime loop
+
+The jog box only holds the **latest** twist. That's right for a velocity, but wrong for steps:
+two clicks between two cycles would lose one. So increments have their own box that **collects**:
+
+```cpp
+struct PendingIncrementCmd { Vector6d base, tool; };   // one slot per frame
+
+// callback (non-RT): static checks, clamp, then add to the slot of its frame
+// update() (RT):      try_set([&](PendingIncrementCmd& p){ taken = p; p = {}; })   // take and clear
+```
+
+- Adding and taking happen under the box's lock, so nothing is lost or counted twice. If the RT
+  side doesn't get the lock, the steps simply wait for the next cycle.
+- **One slot per frame**, so a click in the wrong frame can't block or mix with the right ones.
+- The callback only does checks that depend on the message alone (finite, clamp, frame name).
+  Whether a step is *accepted* depends on the controller state (mode, run frame, Ruckig at rest),
+  and that state lives in `update()`. Reading it from the callback would be a data race, and the
+  state could change between the check and the moment `update()` sees the step anyway.
+
+#### Synchronization: `None`, not `Phase`
+
+With `Phase`, all axes move on a straight line, but only if Ruckig's current motion is collinear
+with the remaining distance. A second click on another axis while the first is still moving breaks
+that, and Ruckig falls back to `Time` sync: all axes must finish together, so **the first axis
+suddenly slows down** to wait for the second. With `None`, every axis has its own time-optimal
+profile: x finishes its step as if nothing happened, y runs its own, the path is a rounded L. With
+one axis per click both are identical anyway.
+
+#### Pre-scaling without a target velocity
+
+In jog mode the pre-scaling scales the operator's twist. In position mode there is no target
+velocity; Ruckig decides how fast it goes. The lever is the limit instead: velocity mode ignores
+`max_velocity`, position mode enforces it. So
+
+$$
+\texttt{max\_velocity}_i = s \cdot v_{max,i}
+$$
+
+with the same $s$ for all six DOFs. **Only the velocity is scaled**: what's protected are joint
+velocity limits and the velocity ramp in front of position limits. A lower acceleration limit would
+only make braking weaker, i.e. the braking distance in front of a joint limit longer.
+
+The scaling is **exact, not conservative**: $s\cdot v_{max}$ is the highest speed the joints allow,
+and Ruckig moves at $\min(\text{own peak}, s\cdot v_{max})$. A 2 mm step peaks at about 17 mm/s
+with the default jerk limits, so a cap of $s\cdot 100$ mm/s only has an effect below $s \approx 0.17$.
+
+**What twist to predict with?** With `None`, every axis that still has distance to go moves
+somewhere between standstill and full speed towards its target, independently of the others:
+
+$$
+v_i \in [\,0,\ \operatorname{sign}(d_i)\,v_{max,i}\,], \qquad d = \texttt{target\_position} - \texttt{current\_position}
+$$
+
+All twists that can occur form a **box** (a rectangle for two moving axes):
+
+```
+ v_y
+ −vmax ┌───────────┐            example: d = (+2 mm, −1 mm, 0, ...)
+       │  possible │            x moves forwards: v_x ∈ [0, +vmax]
+       │   twists  │            y moves backwards: v_y ∈ [0, −vmax]
+     0 └───────────┘
+       0          +vmax  v_x
+```
+
+The pre-scaling has to hold for **every** point of the box, e.g. right after a click on y, x is
+still at full speed while y hasn't started yet.
+
+**The worst case is always at a corner.** A joint velocity is linear in the twist:
+$\dot q_j = a\,v_x + b\,v_y$ (a row of $J^+$). Hold $v_y$ fixed: a linear function of $v_x$ is
+largest at one end of its interval, never in the middle. The same holds for $v_y$, so the worst
+point has both at an end, i.e. it's a corner. Instead of infinitely many points, only the corners
+have to be checked.
+
+**All corners, not just "everything at full speed".** Example: $a = +3$, $b = -2$ (x pushes joint
+$j$ forwards, y backwards), joint limit 0.25 rad/s, $v_{max} = 0.1$:
+
+| Corner | Situation | $\dot q_j$ |
+|---|---|---|
+| (0.1, 0) | x at full speed, y not yet moving | **+0.3** rad/s |
+| (0, −0.1) | x done, y at full speed | +0.2 rad/s |
+| (0.1, −0.1) | both at full speed | +0.5 rad/s |
+
+Here both axes add up, so "both at full speed" happens to be the worst. With $b = +2$ instead, the
+axes cancel: "both" gives 0.1 rad/s, while "x alone" gives 0.3 rad/s. Checking only "both" would
+then give $s = 1$, although the joint would run at 1.2× its limit right after the click.
+
+**Building the corners.** Start with one corner (standstill). Every moving axis doubles the list:
+each corner so far once without and once with that axis at full speed:
+
+```
+start:     [ (0, 0) ]
+axis x:    [ (0, 0), (+v, 0) ]
+axis y:    [ (0, 0), (+v, 0), (0, −v), (+v, −v) ]
+```
+
+Every corner except the first (standstill) then gets the same prediction as a jog twist: rotate
+into base, $\dot q_{pred} = J^+ \dot x_{corner}$, joint velocity factor and position limit factor.
+$s$ is the minimum over all corners. One moving axis gives one corner (the jog prediction once),
+two give 3, all six at most 63. The corners live in a `std::array` of 64 fixed-size vectors on the
+stack (64 = $2^6$, all six axes moving), so nothing is allocated.
+
+**Not covered: an axis that reverses.** +1 mm and right after −2 mm on the same axis: Ruckig first
+brakes, then reverses. While braking, the axis moves against $\operatorname{sign}(d_i)$, which the
+box doesn't contain. That's accepted: braking only lowers the speed, the braking distance of
+millimeter steps is tiny, and the post-scaling and the hard clamp are the backstop.
+
+**Abort in front of a joint limit.** In the slow-down zone the position limit factor goes to 0 at
+the margin. In jog mode that's harmless (target 0 means stop). In position mode it's not: with
+`max_velocity = 0` and distance left, Ruckig has no solution and returns an error, which would
+deactivate the controller; with a tiny limit it crawls asymptotically and never finishes. So
+`s < 0.01` ends the run: Ruckig switches to velocity mode with target 0 and brakes from its current
+(already slow) state. Clicks towards the limit then do nothing, clicks away from it work, because
+the position limit factor is one-sided.
+
+#### Post-scaling and the resync of the position
+
+When the post-scaling clips ($s < 1$), only the fraction $s$ of this cycle's step is executed. Ruckig
+would otherwise believe it moved the full step and report `Finished` short of the target. So the
+resync also advances the position only by the executed part:
+
+```cpp
+current_position += s * (new_position - current_position);    // plus velocity, acceleration as before
+```
+
+In velocity mode Ruckig ignores positions, so this line runs in both modes.
+
+#### Ending a run
+
+- `Finished` in increment mode → back to velocity mode with target 0. Ruckig is at rest, the handover
+  is seamless. The mode check matters: in velocity mode Ruckig also reports `Finished` as soon as the
+  target velocity is reached, i.e. almost always while jogging.
+- A new twist message → velocity mode **from the current state** (velocity and acceleration are not
+  reset), so the arm continues or brakes without a jump. If the twist is in another frame, the
+  normal frame switch rotates Ruckig's state.
+- `s < 0.01` → abort, see above.
+
+#### What is exact
+
+Ruckig integrates each component of $\omega$ separately, while `x_ref` composes rotations
+([background 3](#background-3-orientation-integration-and-error)). Both agree only while the
+rotation axis doesn't change. Rotations don't commute ("10° about x, then 10° about y" ≠ the other
+order), the difference is about $\tfrac12\,\theta_1\theta_2$.
+
+| Case | Exact? |
+|---|---|
+| translations, any number of axes, also overlapping | yes |
+| rotation about **one** axis, any size | yes |
+| base frame: translation and rotation at the same time | yes (translate the TCP, rotate about the TCP) |
+| clicks that don't overlap in time | yes, each step is done before the next starts |
+| rotations about different axes overlapping in time | no: error $\approx \tfrac12\,\theta_1\theta_2$, e.g. 3° + 3° → 0.08° |
+| tool frame: translation while rotating | no: the translation follows the turning tool axes |
+
+Plus, as in jog mode: near singularities the arm falls short of the step ($J J^+$), and "1 mm" means
+1 mm of `x_ref` in the URDF model, so the real arm is as accurate as its calibration. Moves are
+relative and the operator sees the resulting pose, so this is the right trade for a jogger. Exact
+paths or target poses (straight lines between poses, arcs, screw motions) are the job of a
+planner, not of this controller.
+
+### Realtime considerations
+
+`update()` must not allocate. The rule for the data layout in
+[CartesianJogController.hpp](include/robotarm_controllers/CartesianJogController.hpp):
+
+> A **member** exists only if it (a) has to survive between cycles, or (b) has a runtime size and
+> has to be preallocated. Everything else is a **local**.
+
+| Struct | Contents | Lifetime |
+|---|---|---|
+| `Measured state` | $q_{meas}$, $\dot q_{meas}$ | refreshed each cycle |
+| `Reference ref` | $q_{cmd}$, $\dot q_{cmd}$, $\ddot q_{cmd}$, `x_ref` | persistent, reset on activate |
+| `Scratch tmp` | $\dot q_{pred}$, $\dot q_{cmd,new}$, $J$, $J^+$ | valid within one cycle only |
+
+- Cartesian quantities (`Matrix<double,6,1>`, `Vector3d`, `Isometry3d`, `AngleAxisd`) are
+  fixed size, so they're **stack locals at zero cost**, with no resize and no member needed.
+- Joint-space quantities ($n$ joints at runtime) are `VectorXd` members, sized once in
+  `on_configure`. Use `noalias()` for products into them, and in-place updates.
+- Passing a fixed-size vector to a `const VectorXd&` parameter **creates a heap temporary**.
+  Joint-space vectors therefore always stay `VectorXd`.
+- `robotarm_rbd` is allocation-free after `initialize()` (it has its own scratch buffers and
+  error buffer).
+- The realtime box holds a `geometry_msgs/Twist` plus a `Frame` enum, not the `TwistStamped`:
+  `header.frame_id` is a `std::string`, and copying it in `update()` can allocate. The string is
+  matched to the enum in the subscriber callback, outside the realtime thread.
+- The increment box holds two fixed-size `Matrix<double,6,1>` slots. `update()` takes and clears
+  them with `try_set`, a lambda capturing by reference fits `std::function`'s small buffer.
+- The corners of the increment pre-scaling are a `std::array` of 64 fixed-size vectors on the stack
+  (~3 KB). Ruckig's arrays are read and written through `Eigen::Map`, which views them without
+  copying.
+- `test_cartesian_jog_rt_alloc` enforces all of this from the very first cycle after activation.
+
+
+## JointStreamController
+
+### Overview of one control cycle
+
+```
+ commands ─► latest target ──► target_position, target_velocity = 0 ──┐
+                                                                      ▼
+ speed scale k ─► v·k, a·k², j·k³ ─────────────────────────────► Ruckig (position mode)
+                                                                      │ position, velocity, acceleration
+   first cycle with a target: seed from q_meas, q̇_meas, 0             │
+   after that: pass_to_input (own output) ◄───────────────────────────┤
+                                                                      ▼
+                                                       hardware / chain_to reference
+```
+
+In code order (`update()` in [src/JointStreamController.cpp](src/JointStreamController.cpp)):
+
+1. Take the latest target from the realtime box. If there is none yet, return without writing:
+   the interfaces keep what `on_activate` wrote.
+2. Check the number of values against `joints` (`ERROR` on mismatch). A backstop: the callback
+   already drops such messages.
+3. **Ruckig state:** on the first cycle with a target, seed it from the measured position and
+   velocity with acceleration 0 (strict read, `ERROR` on a miss). Otherwise feed back the last
+   output (`pass_to_input`).
+4. Write the target (position, velocity 0) and the limits, scaled by the speed scale.
+5. Run Ruckig with the cycle's `period` as `delta_time` (`ERROR` if `result < 0`).
+6. Write position and velocity, chained also the acceleration.
+
+### Background A: Ruckig in position mode towards a standstill
+
+The controller runs one $n$-DOF Ruckig in **position mode**. The target is the latest streamed
+position with **target velocity 0**:
+
+```cpp
+input.target_position = latest command;
+input.target_velocity = 0;
+ruckig_.update(input, output);
+output.pass_to_input(input);
+```
+
+Ruckig plans the time-optimal jerk-limited trajectory from the current motion to a standstill at the
+target, and replans as soon as the target changes. Target velocity 0 is the conservative choice for
+a stream whose future is unknown:
+
+- **No overshoot.** Every plan ends at rest on the last target, so the arm never moves past a
+  position the sender actually asked for, and stops cleanly when the stream stops.
+- **No velocity estimate needed.** A target velocity would have to be estimated from the stream by
+  differentiation, which amplifies the jitter of a teleoperation device and of the network timing.
+
+The cost is **lag**. With a target moving at constant speed, the arm runs as fast as it can while
+always staying able to stop at the current target. It settles roughly a braking distance behind the
+target, about $v^2/(2a)$ plus a jerk term: at 0.5 rad/s with $a = 4$ rad/s² that's ~0.03 rad. Higher
+acceleration and jerk limits shrink the lag; a sender that streams small, dense steps sees smooth
+continuous motion rather than stop-and-go.
+
+A target jump (e.g. a new pose selected in a GUI) is handled the same way: the jump only moves the
+goal, the motion towards it stays within the limits.
+
+### Background B: seeding and feedback
+
+Like the jog controller ([background 4](#background-4-smooth-motion-with-ruckig)), Ruckig is fed its
+**own output**, not measurements. The measured state is noisy, and feeding it back would make Ruckig
+replan every cycle. Ruckig's state is the *intent*; the drives (or the impedance controller) make
+the arm follow it.
+
+The measured state is used once, to seed Ruckig, and the timing of that matters:
+
+| Moment | What is commanded |
+|---|---|
+| `on_activate` | measured position, velocity 0: the arm holds where it is |
+| no target yet | nothing new, the activation command stays on the interfaces |
+| first cycle with a target | Ruckig seeded from **measured** position and velocity, acceleration 0 |
+| every later cycle | Ruckig's own output |
+
+Seeding on the first *target* rather than on activation means the trajectory starts where the arm
+actually is when the stream starts. If the arm moved in between, seeding on activation would start
+with a step back to the activation pose.
+
+### Background C: speed scaling
+
+`~/scale_speed` sets a factor $k \in (0, 1]$, stored in an atomic and read every cycle. It scales the
+limits as a **time scaling**: running a trajectory $q(t)$ as $q(k\,t)$ scales the $n$-th derivative
+by $k^n$, so
+
+$$
+v_{max} \leftarrow k\,v_{max}, \qquad a_{max} \leftarrow k^2\,a_{max}, \qquad j_{max} \leftarrow k^3\,j_{max}
+$$
+
+Scaling only the velocity would change the shape of the motion: a short move never reaches the
+velocity limit, so it would not slow down at all. With the time scaling, every move takes $1/k$ as
+long on the same path, which is what an operator expects from a speed override.
+
+The limits are written every cycle. Ruckig compares its input with the last call, so a change of $k$
+triggers exactly one replan. Lowered while moving, Ruckig first brings the motion back within the
+new limits and then continues towards the target. The service rejects values outside (0, 1] and
+non-finite values, because 0 or a negative limit would make Ruckig fail and stop the controller.
+
+### Background D: synchronization
+
+| `sync_joints` | Ruckig | Behavior |
+|---|---|---|
+| `false` | `Synchronization::None` | every joint runs its own time-optimal profile; small moves finish first |
+| `true` | `Synchronization::Time` | all joints finish at the same time; fast joints are slowed down to the slowest |
+
+For a stream (teleoperation, leader arm), `None` gives the least lag: each joint follows its own
+target as quickly as possible, and the targets are close together anyway. `Time` makes single large
+moves (a jump to a new pose) look coordinated. The joint space path is then still not exactly a
+straight line; that would be `Phase`, which only works from rest or for collinear motion and falls
+back to `Time` otherwise (see [background 7](#synchronization-none-not-phase) for the same trade-off
+in the jog controller). Neither mode says anything about the Cartesian path of the TCP.
+
+### Background E: switching controllers while moving
+
+The joint stream and the jog controller claim the same interfaces, so they are switched, never run
+together. On activation each writes the measured position with **velocity 0**. Switching while the
+arm moves therefore stops it as hard as the drives' own limits allow, and the new controller starts
+from rest (the joint stream controller seeds the measured velocity of the then braking arm on its
+first target). Switch at rest.
+
+There is no handover of the motion state between the controllers: the jog controller's Ruckig is
+Cartesian, this one is in joint space, and both are re-seeded from measurements.
+
+### Realtime considerations
+
+- The target is a `Float64MultiArray` in a `RealtimeThreadSafeBox`. `update()` reads it with
+  `try_get`; if the lock is contended, the previous target is used for one more cycle.
+- Copying the target into `joint_commands_` allocates on the first command after configure (the
+  vector grows from 0 to $n$) and whenever a message with a different size arrives. With the
+  expected size, the vector's capacity is reused.
+- Ruckig uses `DynamicDOFs`; its buffers are sized in `on_configure`.
+- The speed scale is a `std::atomic<double>`, written by the service and read in `update()` without
+  a lock.
+- There is no malloc counter test for this controller yet.
+
+
+## CartesianImpedanceController
+
+### Overview of one control cycle
+
+```
+ q, q̇ ─► RNEA(q, 0, 0) ─────────────────────────────────────────► τ_gravity
+         │
+         ├ gc:        hold anchor update ─► −D_j·q̇ − K_h·(q − q_anchor) ─────────► τ_mode
+         └ impedance: references (NaN → hold / 0), stiffness from the box (try_get)
+                      FK, J at q and q_d ─► e, ė, K (tcp: R_d·K·R_dᵀ per block)
+                      Λ(q) ─► D(q) from ζ, K (double diagonalization)
+                      joint damping cap: s_i from diag(Jᵀ·D·J), ė = J·(s∘q̇) − J_d·(s∘q̇_d)
+                      ─► F_spring (norm clamped), F_damper = −D·ė
+                      RNEA(q, q̇, q̈_d, no gravity) + Jᵀ·F_spring + s∘(Jᵀ·F_damper)
+                      − D_j·(q̇ − q̇_d) ────────────────────────────────────────────► τ_mode
+                                                                                     │
+                      joint limit protection: scale τ_mode towards a limit, push ─► τ_limit
+                                                                                     │
+ τ = τ_gravity + τ_mode + τ_limit ─► start ramp ─► rate limit ─► clamp ─► effort ─► hardware
+```
+
+In code order (`update_and_write_commands()` in
+[src/CartesianImpedanceController.cpp](src/CartesianImpedanceController.cpp)):
+
+1. Read the joint state (best effort).
+2. **Gravity**: $g(q)$ from the RNEA with zero velocity and acceleration, both modes.
+3. **Mode torque** $\tau_{mode}$, everything the controller "wants" on top of gravity:
+   - *gc:* drag the hold anchors along, joint damping plus hold spring.
+   - *impedance:* read the references and the stiffness (`try_get`, keeps the last value when the
+     box is locked), forward kinematics and Jacobian at $q$ and $q_d$, pose and velocity error, $K$
+     in the base frame (a tcp diagonal rotated per block with the reference orientation), apparent mass $\Lambda(q)$ and the damping matrix $D(q)$, the
+     per joint damping cap, spring (norm clamped) and damper wrench, dynamics feedforward, joint
+     damping.
+4. **Joint limit protection**: inside a zone, scale the part of $\tau_{mode}$ towards the limit
+   down, add the outward push $\tau_{limit}$. Gravity is not touched.
+5. Sum, **start ramp** (blend from the measured effort over 1 s after activation).
+6. **Rate limit** against the previous command, then **clamp** to the effort limits. Both fail on
+   NaN, which stops the controller.
+7. Write the efforts.
+
+### Background A: from a wrench to joint torques
+
+Springs and dampers at the TCP produce a **wrench** $F = [f^T\ m^T]^T$ (force and moment, base
+frame, moment about the TCP). The motors produce joint torques. The mapping follows from virtual
+work: the power the joints put in equals the power at the TCP, for every joint velocity,
+
+$$
+\tau^T \dot q = F^T \dot x = F^T J \dot q
+\quad\Rightarrow\quad
+\tau = J^T F
+$$
+
+with the same geometric Jacobian $J$ (rows $[v;\ \omega]$, base frame, TCP point) the jog controller
+uses for velocities ([background 1](#background-1-twists-frames-and-the-jacobian)). Per joint,
+$\tau_i = j_i^T F$: a joint gets as much torque as its own motion points along the force. A joint
+that moves the TCP perpendicular to $F$ gets none, its bearings carry that part.
+
+With the singular value decomposition $J = U \Sigma V^T$ the two directions read
+
+$$
+\dot q = J^{-1}\dot x = V \Sigma^{-1} U^T \dot x,
+\qquad
+\tau = J^T F = V \Sigma U^T F
+$$
+
+Velocities scale with $1/\sigma$, forces with $\sigma$. Near a singularity ($\sigma \to 0$) the
+inverse needs huge joint velocities, while a force in the singular direction needs **no** torque:
+the structure carries it. So $\tau = J^T F$ needs no inversion and never blows up. The spring just
+loses its effect in the singular direction.
+
+$J^T F$ is computed explicitly instead of passing the wrench to the RNEA (which could add it, in
+the TCP frame), so each term of the control law stays a separate, inspectable torque.
+
+### Background B: the pose error
+
+Current and reference pose come from forward kinematics, $T = FK(q)$ and $T_d = FK(q_d)$, both in
+the base frame. The error follows the **mechanics convention**, current minus reference, so the
+spring is $F = -K e$:
+
+$$
+e = \begin{bmatrix} p - p_d \\ \log(R R_d^T) \end{bmatrix}
+$$
+
+The orientation part is the **rotation vector** (axis times angle, $\theta \in [0, \pi]$) of the
+relative rotation, expressed in the base frame like the angular rows of $J$:
+
+```cpp
+Eigen::AngleAxisd aa(R * R_d.transpose());
+e_o = aa.angle() * aa.axis();
+```
+
+Differences of Euler or RPY angles would wrap around (179° vs −179° is a 358° difference), couple
+the axes and fail at gimbal lock. A rotation matrix has exactly one value per orientation, so the
+log map always gives the shortest rotation. $R_d R^T$ gives exactly $-e_o$; $R_d^T R$ is the same
+rotation expressed in the reference frame, not the negative.
+
+**The 180° flip.** Past 180° the shortest rotation is the other way round: 190° about $k$ becomes
+170° about $-k$, and the spring moment flips from pulling back to pulling forward. This depends
+only on the relative TCP orientation, not on the joint angles themselves. The spring clamp bounds
+the moment jump to $2\cdot$`max_spring_moment`. The error is not unwrapped: the winding of an
+orientation only exists in joint space, and the joint limit protection handles that side.
+
+**Spring clamp.** The spring wrench is limited by the **norm**, translation and rotation separately:
+
+$$
+f_s = -K_p e_p,\quad \lVert f_s \rVert \le f_{max};
+\qquad
+m_s = -K_o e_o,\quad \lVert m_s \rVert \le m_{max}
+$$
+
+A norm clamp keeps the direction (a per-axis clamp would bend it), works for any $K$ including 0,
+and is independent of the frame. The damper is not clamped: it only dissipates, and the torque
+clamp bounds it.
+
+### Background C: velocity error and damping
+
+A spring alone stores energy and oscillates. The damper removes it. The velocity error is
+**computed from the measured joint velocity**, not by differentiating $e$:
+
+$$
+\dot e = J(q)\,\dot q - J(q_d)\,\dot q_d,
+\qquad
+F_{damper} = -D(q)\,\dot e
+$$
+
+$D(q)$ is a full symmetric 6×6 matrix, recomputed every cycle
+([background H](#background-h-damping-from-a-damping-ratio)).
+
+The reference velocity uses the Jacobian at the **reference** pose, it is the velocity of the
+reference frame. The rotational part is $\omega - \omega_d$, the physical angular velocity, which is
+only the derivative of $e_o$ for small errors, but it is what dissipates power ($m^T \omega$).
+
+**Damping the velocity error, not the velocity.** With a reference moving at constant speed $v_d$,
+in steady state the spring has to hold whatever force the other terms leave:
+
+$$
+\text{damping } \dot x:\ K e = D v_d \;\Rightarrow\; e = D v_d / K
+\qquad
+\text{damping } \dot x - \dot x_d:\ e = 0
+$$
+
+E.g. $K = 500$ N/m, $D = 50$ N·s/m, $v_d = 0.1$ m/s would lag 1 cm with the first variant. What
+remains with the second is every force the model doesn't know, mostly friction:
+$e \approx F_{unmodeled} / K$.
+
+**Joint damping stays on in impedance mode.** At a singularity some joint motions don't move the
+TCP (e.g. axis4 and axis6 counter-rotating when aligned). $e$ and $\dot x$ don't change, so the
+Cartesian terms don't see them, and gravity compensation doesn't hold them either. Only $D_j$ brakes
+such motion. In Cartesian terms it adds the anisotropic damping $J^{-T} D_j J^{-1}$, so it is kept
+small.
+
+### Background D: feedforward
+
+The spring only reacts to deviations. The feedforward provides what the intended motion needs, so
+the spring only handles the rest. The RNEA computes the inverse dynamics, and the arguments decide
+what is compensated:
+
+$$
+\text{RNEA}(q, v, a) = M(q)\,a + C(q, v)\,v + g(q)
+$$
+
+| Term | Argument | Why |
+|---|---|---|
+| gravity $g$ | measured $q$, computed separately | gravity acts on the real pose. At the reference pose the mismatch $g(q_d) - g(q)$ acts like an extra, possibly negative, spring |
+| Coriolis / centrifugal | measured $\dot q$ | compensates the real velocity terms, like gravity |
+| inertia | reference $\ddot q_d$ | anticipates the intended acceleration |
+
+Feedforward uses reference values, state compensation uses measured values. A measured acceleration
+in the inertia term would be positive feedback: $M\ddot q_{meas}$ pushes along with exactly the
+force the inertia resists with, the arm feels massless, and any delay or model error makes the
+effective mass negative.
+
+$\dot J$ doesn't appear, because the reference is already in joint space. The dynamics part is
+computed with gravity switched off (`gravity = 0` in the RNEA), so gravity stays a separate torque
+that the joint limit protection does not touch.
+
+### Background E: the closed loop
+
+Inserting the control law into the robot dynamics $M\ddot q + C\dot q + g = \tau + J^T F_{ext}$,
+gravity and Coriolis cancel:
+
+$$
+M\,(\ddot q - \ddot q_d) + D_j\,(\dot q - \dot q_d) = J^T\big(-K e - D\dot e + F_{ext}\big)
+$$
+
+Without $D_j$ and the $\dot J$ terms, with $\ddot e = J(\ddot q - \ddot q_d)$ and multiplying by
+$J^{-T}$:
+
+$$
+\Lambda(q)\,\ddot e + D\,\dot e + K\,e = F_{ext},
+\qquad
+\Lambda = J^{-T} M J^{-1} = \big(J M^{-1} J^T\big)^{-1}
+$$
+
+The TCP behaves like the designed spring and damper, with the **apparent mass** $\Lambda(q)$ of the
+arm (the joint inertia seen from the TCP, $\tfrac12 \dot q^T M \dot q = \tfrac12 \dot x^T \Lambda
+\dot x$). This is impedance control **without inertia shaping**:
+
+| Property | Result |
+|---|---|
+| statics | exact: $K e = F_{ext}$ in every pose |
+| stiffness, damping force | as designed |
+| mass | $\Lambda(q)$: pose dependent, anisotropic, couples translation and rotation |
+| natural frequency | $\omega_n = \sqrt{K/\Lambda}$ varies with pose and direction |
+| damping ratio | the configured $\zeta$ in every mode and pose, because $D(q)$ follows $\Lambda(q)$ ([background H](#background-h-damping-from-a-damping-ratio)). A constant $D$ would give $\zeta = D / (2\sqrt{K\Lambda})$ varying with the pose |
+| paths | curve: $\ddot x = \Lambda^{-1} F$ is not parallel to $F$ |
+
+Shaping the mass to a designed $\Lambda_d$ would need the external force itself,
+$F_{ctrl} = \Lambda\Lambda_d^{-1}(-Ke - D\dot e) + (\Lambda\Lambda_d^{-1} - I)\,F_{ext}$, i.e. a
+force/torque sensor (or an observer estimate). Without one, $\Lambda_d = \Lambda$.
+
+**Stability.** With a stationary reference the total energy only decreases:
+
+$$
+V = \tfrac12 \dot q^T M \dot q + \tfrac12 e^T K e,
+\qquad
+\dot V = -\dot x^T D \dot x - \dot q^T D_j \dot q \le 0
+$$
+
+(Coriolis does no work, $\dot M - 2C$ is skew symmetric.) This holds for the pose dependent $D(q)$
+too, it only has to stay positive semidefinite, which it is by construction. The controlled arm is **passive**: coupled
+to any passive environment, a table or a hand, it stays stable. A reference 1 cm inside a table
+presses with $K \cdot 0.01$ m. The argument assumes continuous time, no saturation and a correct
+model, so $K$ and $D$ are bounded in practice by the 500 Hz loop and the velocity noise. On the
+real arm the light wrist joints hit that bound first, which is what the joint damping cap is for
+([background I](#background-i-joint-damping-cap)).
+
+### Background F: joint limit protection
+
+The Cartesian spring knows nothing about joint limits. Instead of a repelling spring that would
+have to win against it (and only does so for suitable gains), the torque **towards** a limit is
+scaled down in a zone in front of it. Per joint, with the penetration $s \in [0, 1]$ into the zone
+(0 at its start, 1 at the limit):
+
+$$
+s_{upper} = \operatorname{clamp}\!\left(\frac{q - (q_{max} - z)}{z},\, 0,\, 1\right)
+$$
+
+| In the upper zone | |
+|---|---|
+| mode torque towards the limit ($\tau_{mode} > 0$) | scaled by $(1 - s)$ |
+| mode torque away from the limit | untouched |
+| push | $\tau_{limit} = -s \cdot \text{push} \cdot \text{effort}$ |
+
+The lower zone is mirrored. At the limit no controller term can push further in, independent of
+$K$, the spring clamp or the reference, and the push moves the joint back out. Gravity is not
+scaled, it holds weight and drives nothing. Joint damping is part of $\tau_{mode}$: it contains the
+velocity feedforward $D_j \dot q_d$, which would otherwise push a joint into its limit when the
+reference moves towards it. The zones of a joint must not overlap (checked), and joints without
+limits in the URDF are skipped.
+
+What remains is physics: a joint arriving fast needs the zone as braking distance, and an external
+force can still press a joint in, against at most `effort`.
+
+### Background G: the breakaway hold in gc mode
+
+Gravity compensation alone leaves the arm drifting with every model error. The hold is a spring
+to an anchor per joint, and the anchor is dragged along once the spring torque exceeds the
+breakaway torque, like static friction:
+
+$$
+\varepsilon_{max} = \tau_{break} / k_h,
+\qquad
+q_{anchor} \leftarrow \operatorname{clamp}(q_{anchor},\, q - \varepsilon_{max},\, q + \varepsilon_{max}),
+\qquad
+\tau_{hold} = -k_h\,(q - q_{anchor})
+$$
+
+Pushed by hand, the arm moves freely once the push exceeds the breakaway torque and stays where it
+is let go. The breakaway torque has to exceed the gravity model error, otherwise the arm sags. In
+`impedance` mode the hold is off, the Cartesian spring takes its place.
+
+### Background H: damping from a damping ratio
+
+For one mass $m$ on a spring $k$ the damper $d = 2\zeta\sqrt{k m}$ gives the damping ratio $\zeta$.
+The TCP mass is the matrix $\Lambda(q)$, which changes with the pose (5–7× in translation, 17–25× in
+rotation over the workspace, see [task space inertia](../../docs/dynamics/task_space_inertia.md)), and
+couples the axes. A constant $D$ therefore rings in heavy poses and creeps in light ones. Instead,
+$D(q)$ is computed every cycle so that every **mode** of $\Lambda\ddot e + D\dot e + K e = 0$ has the
+same $\zeta$:
+
+| Step | Where | Computation |
+|---|---|---|
+| apparent mass | `RobotarmRbd::calculate_task_space_inertia` | $M(q)$ from 6 RNEA calls (armature included), $\Lambda = (J M^{-1} J^T + \lambda^2 I)^{-1}$, both inverses by Cholesky |
+| mass becomes $I$ | controller | $\Lambda = L L^T$ (Cholesky), $\tilde K = L^{-1} K L^{-T}$ |
+| modes | controller | $\tilde K = V \operatorname{diag}(k_0) V^T$ (symmetric eigen decomposition), $k_0 = \omega^2$ per mode |
+| damp each mode | controller | $d_i = 2\zeta\sqrt{k_{0,i}}$ (mass 1 in these coordinates) |
+| back to Cartesian | controller | $D = (L V)\operatorname{diag}(d)\,(L V)^T$ |
+
+In the coordinates $w = (LV)^T x$ the mass is $I$ and the stiffness is diagonal, so the system splits
+into six independent 1D oscillators, each damped exactly. The transformation back keeps the
+dissipated power, which gives the last line.
+
+Properties:
+
+- **One $\zeta$ for all modes** makes $D = 2\zeta\,L\sqrt{\tilde K}\,L^T$ a matrix square root, unique and
+  continuous in $q$ even where two mode frequencies cross. A $\zeta$ per mode would let $D$ jump when
+  the modes swap order.
+- **Any symmetric $K$ works**, also a non diagonal one (e.g. a stiffness rotated into the tool frame).
+  Per-axis damping $D_i = 2\zeta\sqrt{K_i\Lambda_{ii}}$ would ignore the coupling: it under-damps the
+  heaviest mode (0.36–0.48 for a target of 0.7) and its level depends on the stiffness ratio.
+- **Bounded at singularities.** $\Lambda$ grows like $1/\sigma^2$ in the singular direction, but the
+  motors only feel $J^T D J$: $\sqrt\Lambda \sim 1/\sigma$ against $J \cdot J \sim \sigma^2$, so the joint
+  damping stays bounded and goes to zero in that direction (where the spring has no effect either).
+  Per-axis damping would leak the large $\Lambda_{ii}$ into joint directions that can move.
+- **Why $(J M^{-1} J^T + \lambda^2 I)^{-1}$ and not $J^{+T} M J^{+}$:** the damped $J^+$ of the jog
+  controller shrinks the inverse in the singular direction, so $\Lambda$ would drop back to 0 at the
+  singularity, the opposite of the physics, and its Cholesky would fail there. Regularizing the
+  inverse mass instead caps $\Lambda$ at about $1/\lambda^2$ and changes it by
+  $\approx \lambda^2 \Lambda$ elsewhere (0.05 % at 4.6 kg).
+- **Zero stiffness** in a mode gives $k_0 = 0$ and no Cartesian damping there, `joint_damping`
+  brakes it.
+- **Armature:** a too small model armature makes $\Lambda$ too light, the real $\zeta$ ends up lower
+  by an almost constant factor. A too large one costs almost nothing. The URDF `<armature>` values
+  are the real ones (validated on the arm), the same source as the MuJoCo plant.
+
+Cost: about 7 µs per cycle on a Ryzen 7 5800H, everything fixed size 6×6 on the stack, no
+allocation. The derivation step by step is in the
+[theory notes](../../docs/cartesian_impedance/README.md#8-damping-from-a-damping-ratio).
+
+### Background I: joint damping cap
+
+Background H damps the **TCP**. The motors, however, feel that damping in joint space. With
+$\tau = J^T F_{damper} = -J^T D J\,\dot q$ (reference at rest), the damper acts like the joint damping
+matrix
+
+$$
+D_q = J^T D\, J \qquad (n \times n)
+$$
+
+Its diagonal $D_{q,ii} = j_i^T D\, j_i$ ($j_i$ the column of $J$, the TCP motion of joint $i$) is how
+strongly joint $i$ is braked by its own velocity. Its off-diagonals are how strongly the velocity of
+one joint drives torque on another. Neither is set directly: they follow from $K$, $\zeta$, $\Lambda(q)$
+and $J(q)$, so they change with the pose and the stiffness. Because the TCP sits away from the wrist
+center, also the **linear** stiffness lands on the wrist joints ($j_i$ of a wrist joint has a
+translational part of the lever arm times its rotation).
+
+#### Why too much joint damping is unstable
+
+Background E shows the controlled arm is passive for any positive semidefinite $D$, in continuous
+time with a rigid arm. The real loop is neither, and on the arm too much damping on a joint made it
+oscillate.
+
+**Measured on the arm (2026-10-30).** Pushed by hand in impedance mode, the wrist started to
+oscillate and the other joints followed through the off-diagonals of $D_q$. Joint damping from the
+model at the poses of the failures (logs and which variant each was recorded with:
+[docs/tuning](../../docs/tuning/README.md#impedance-logs-2026-10-30)):
+
+| Config ($K_{lin}$ / $K_{ang}$ / $\zeta$) | axis 4 $D_{q,44}$ | axis 5 $D_{q,55}$ | Result |
+|---|---|---|---|
+| 100 / 3 / 0.5 | 0.31 | 0.18 | stable |
+| 200, 200, 100 / 3 / 0.5 | 0.35 | 0.21 | axis 4 at 46 Hz, axis 5 at 39 Hz, runaway |
+
+All with `torque_rise_time` 0.003 s, where the torque rate limit never triggered. The first test
+(200 / 5 / 0.7, axis 5 at 0.42) ran with 0.03 s: the rate limit was active in almost every cycle,
+added lag and pushed the oscillation down to 27 Hz, so its log looks different and is not
+comparable.
+
+Axis 1, arm stretched out (q2 ≈ −96°, q3 ≈ 79°), pushed and jogged: own damping $D_{q,11}$ ≈ 2.1
+N·m·s/rad, repeated bursts at 85–90 Hz, axis 1 alone. Axis 2 and 3 carried much more damping (up to
+9 and 3 N·m·s/rad) without problems, axis 6 never failed.
+
+**So the cause is too much damping on a joint.** Below a joint specific value the same joint was
+stable, above it oscillated.
+
+**How a delayed damper adds energy.** The motor puts the power $P = \tau \dot q$ into the joint. For
+an oscillation $\dot q = V\cos(\omega t)$ and a torque $\tau = A\cos(\omega t + \varphi)$, averaged
+over one period:
+
+$$
+\bar P = \tfrac12 A V \cos\varphi
+\qquad \varphi = \text{angle between torque and velocity}
+$$
+
+At $\varphi = 180°$ the torque opposes the velocity and takes energy out (the ideal damper
+$\tau = -d\dot q$), at $90°$ no net energy flows, below $90°$ energy goes in, most at $0°$. With the
+delay the damper is $\tau = -d\,\dot q(t - T)$ and lags the ideal damper by $\omega T$:
+
+$$
+\varphi = 180° - \omega T
+$$
+
+| Lag $\omega T$ | $\varphi$ | Effect |
+|---|---|---|
+| 0° | 180° | brakes fully |
+| 90° | 90° | neutral |
+| 180° | 0° | pushes fully, most energy in |
+| 270° | −90° | neutral again |
+
+So the damper adds energy once its lag exceeds **90°**, not 180°. The 180° of the Nyquist criterion
+is the loop phase: for one joint $L(s) = \frac{d}{J s} e^{-sT}$, the mass (torque to velocity)
+already contributes −90°, the delay $-\omega T$, so the loop reaches −180° at $\omega T = 90°$. Both
+are the same condition, counted at different points of the loop. More damping raises the frequency
+where the loop gain is 1, there the delay lag is larger, so more damping makes it worse.
+
+**In the logs** (`docs/tuning/impedance_test1–4.csv`), $\varphi$ between the logged effort and
+velocity of the oscillating axis:
+
+| Log | Axis | Frequency | $\varphi$ | Lag $180° - \varphi$ |
+|---|---|---|---|---|
+| test1 | axis 4 | 48 Hz | 68° | 112° |
+| test1 | axis 5 | 44 Hz | 70° | 110° |
+| test4 | axis 5 | 38 Hz | 40° | 140° |
+| test2 | axis 5 | 38 Hz | 94° | 86° (large amplitude) |
+| test1 | axis 1 | 90 Hz | 20° | 160° |
+| test3 | axis 1 | 86 Hz | 9° | 171° |
+
+Axis 1 pushes almost fully along the motion, axis 4 and 5 clearly pump in most bursts, the test2
+burst is about neutral. The logged effort is the total motor torque (damper, spring, couplings from
+other joints), not the damper alone, and at 500 Hz logging a 90 Hz oscillation has only 5–6 samples
+per period (about ±10°). Which log belongs to which config was not recorded, the reconstructed
+assignment is in [docs/tuning](../../docs/tuning/README.md#impedance-logs-2026-10-30).
+
+**What contributes**, known qualitatively, not identified:
+
+- **Delay.** The damping torque is computed from a velocity that is a few ms old and arrives at the
+  motor a few ms later: 500 Hz controller cycle, pipelined CAN round trip, encoder filter and
+  current loop. A delayed damper turns from braking to pushing at high frequencies.
+- **Belt resonance.** All joints are belt driven and the velocity is measured on the motor side.
+  The belt is a spring between motor and link, near its resonance the motor does not move with the
+  link and the rigid model says little about what it feels. The rigid MuJoCo model doesn't
+  reproduce the oscillations.
+
+Axis 1 oscillates much faster than the wrist and with torque and velocity almost in phase, so delay
+and belt don't combine the same way on every joint. The natural damping of the drives presumably
+makes the difference: axis 2 and 3 are the only two stage drives, and axis 6
+has to move the second belt pair of the differential along, axis 5 does not. So axis 1, 4 and 5 are
+much more lightly damped than axis 2, 3 and 6, which matches where the oscillations appeared. There
+is no model that gives the limits.
+
+**Outlook:** quantify the natural damping per joint (and the belt resonances), to confirm this and
+to explain the limits instead of only measuring them.
+
+**The upper limits are measured, not computed.** `max_joint_damping` is set conservatively below the
+damping at which a joint oscillated: axis 1 0.8 (oscillated at ≈ 2.1), axis 4 0.25 (stable 0.31,
+oscillated 0.35), axis 5 0.15 (stable 0.18, oscillated 0.21), axis 6 0.08 (conservative, never
+failed). Axis 2 and 3 get caps above their largest damping in the workspace, so they never act. A
+different delay, belt tension or tool can move the limits, then they have to be measured again.
+
+**Lower limit.** The spring acts with the same delay $T$. $-K x(t - T) \approx -K x + K T \dot x$: a
+delayed spring is the spring plus a **negative** damping $K T$. A joint whose own damping is below
+$K_{q,ii}\,T$ ($K_q = J^T K J$) winds itself up at about its spring frequency (a few Hz), so every cap
+has to stay above that:
+
+$$
+K_{q,ii}\, T \;<\; d_{ii} \;<\; d_{max,i}
+$$
+
+With a delay of a few ms: for axis 5 at 300 N/m, 3 N·m/rad, $K_{q,55} \approx 9.6$ N·m/rad, lower
+limit ≈ 0.06. For axis 1 with the arm stretched out: $K_{q,11} \approx 45$–70 N·m/rad, lower limit ≈
+0.3–0.4. A variant of the cap that also counted the couplings pushed the wrist own damping to
+0.01–0.03, below this limit, and the wrist oscillated at 5–6 Hz; it was dropped. A higher stiffness
+narrows the window from below.
+
+#### Why a cap per joint and not a smaller $\zeta$
+
+$\zeta$ and $K$ are global. Lowering them until the wrist is stable takes the damping away from every
+TCP direction, also the ones carried by the heavy joints, which are far from their limit. The cap
+only acts on the joint that exceeds its limit, in the poses where it does.
+
+#### The scaling
+
+Per joint, the controller computes the cartesian part of its damping and how much is allowed
+(`joint_damping` is added on top anyway, so it counts against the cap):
+
+$$
+d_{ii} = j_i^T D\, j_i,
+\qquad
+a_i = d_{max,i} - D_{j,ii},
+\qquad
+s_i = \begin{cases} 1 & d_{ii} \le a_i \\ \sqrt{a_i / d_{ii}} & d_{ii} > a_i \end{cases}
+$$
+
+and replaces the projected damper by
+
+$$
+D_q' = S\, J^T D\, J\, S,
+\qquad
+S = \operatorname{diag}(s),
+\qquad
+D'_{q,ij} = s_i\, s_j\, D_{q,ij}
+$$
+
+| Entry | Result |
+|---|---|
+| diagonal of a capped joint | $s_i^2 d_{ii} = a_i$: exactly at the cap, not below |
+| diagonal of an uncapped joint | unchanged |
+| coupling capped ↔ uncapped | scaled by $s_i$ |
+| coupling between uncapped joints | unchanged |
+
+The square root is there because $s_i$ acts twice on joint $i$: on its velocity going into the damper
+and on its torque coming out.
+
+Properties:
+
+- **Still dissipative.** $S D_q S$ is a congruence transform of a positive semidefinite matrix, so it
+  stays symmetric and positive semidefinite. The energy argument of
+  [background E](#background-e-the-closed-loop) holds with $\dot V = -(S\dot q)^T J^T D J\,(S\dot q) -
+  \dot q^T D_j \dot q \le 0$. Clipping the damper torque instead would break that.
+- **Damps the velocity error, as before.** $\dot q$ and $\dot q_d$ are scaled alike,
+  $\dot e' = J\,(s \circ \dot q) - J_d\,(s \circ \dot q_d)$, so following the reference exactly still gives
+  no damping torque, and a chained jog or stream is not braked.
+- **Continuous.** $d_{ii}$ is continuous in $q$ and $K$, and so is $s_i$: no jump when a pose or a
+  runtime stiffness change crosses the cap.
+- **The spring is not touched.** Only $F_{damper}$ is scaled, stiffness, statics and the spring
+  clamps behave as before.
+- **Bounded through singularities**, like the unscaled damper: $s_i \le 1$ only removes damping.
+
+In code (`compute_impedance_torque()`):
+
+```cpp
+d_j = D * J;                                        // 6×n, once
+d_ii = J.col(i).dot(d_j.col(i));                    // diag(Jᵀ·D·J) without building it
+s[i] = d_ii > allowed ? sqrt(allowed / d_ii) : 1;
+de = J * (s ∘ dq) - J_d * (s ∘ dq_d);               // velocities in
+F_damper = -D * de;
+tau_impedance = Jᵀ·F_spring + s ∘ (Jᵀ·F_damper);    // torques out
+```
+
+All vectors are preallocated in the scratch, the cost is one 6×6 by 6×n product and n dot
+products per cycle.
+
+#### What it costs
+
+In TCP directions that are mostly made by a capped joint (orientation, small motions through the
+wrist) the damping drops below what $\zeta$ asks for. For a capped joint on its own, with the
+spring $k_i = (J^T K J)_{ii}$ it feels and its inertia $m_i$:
+
+$$
+\zeta_i \approx \frac{d_{max,i}}{2\sqrt{k_i\, m_i}}
+$$
+
+So with the damping capped, a softer spring in those directions gives back some damping ratio. If
+the wrist rings after a release, lower `cartesian_angular_stiffness` instead of raising the cap.
+Joint friction adds real damping on top, so the wrist behaves better than this estimate.
+
+#### Choosing the values
+
+The limits are properties of the loop on the real arm, not of the model:
+
+1. Log the full rate joint states while pushing the arm in impedance mode
+   ([docs/tuning/joint_state_log.py](../../docs/tuning/joint_state_log.py)), with the E-stop ready.
+2. Raise the stiffness (or $\zeta$) until a joint starts to oscillate. The joint whose velocity grows
+   first is the one at its limit, the others follow through the couplings.
+3. Compute $D_{q,ii}$ of that joint from the model at the logged pose and configuration, and set
+   `max_joint_damping` with margin below it.
+4. Set the joints that never failed high enough that they never act.
+
+The limits scale with the delay: a faster loop or `strict_sequential` raises them, more filtering
+(a lower `pll_filter_hz` on the drives) or a torque rate limit inside the loop lowers them. Measure
+again after such a change.
+
+### Realtime considerations
+
+Same rules as the [jog controller](#realtime-considerations): members only for state that survives
+a cycle or has a runtime size, everything Cartesian is a fixed size stack local.
+
+| Struct | Contents | Lifetime |
+|---|---|---|
+| `Measured state` | $q$, $\dot q$, $\tau$ | refreshed each cycle |
+| `Reference ref` | last command, start torque, hold anchor, $q_d$, $\dot q_d$, $\ddot q_d$ | persistent, reset on activate |
+| `Scratch tmp` | one vector per torque term, $J$, $J(q_d)$, $D J$, the damping scale $s$ and the scaled velocities, a zero vector for the gravity call | valid within one cycle only |
+
+- $\dot e$ is computed as two products, $J (s \circ \dot q) - J_d (s \circ \dot q_d)$, each giving a fixed size
+  result. The scaled velocities are written to preallocated scratch vectors first. A product with
+  the `cwiseProduct` expression or $J(\dot q - \dot q_d)$ could create a heap temporary for the
+  `VectorXd` operand.
+- The gravity RNEA gets a preallocated zero vector, not the references, so the order of the
+  computations can't corrupt them.
+- `Eigen::Vector3d::Zero()` for the TCP wrench and the gravity argument is fixed size, no
+  allocation.
+- The damping law works on fixed size 6×6 locals (`LLT`, `SelfAdjointEigenSolver`). $M$ and its
+  Cholesky have the runtime size $n$ and are preallocated in the scratch of `RobotarmRbd`.
+- `test_cartesian_impedance` enforces this in both modes from the first cycle after activation,
+  including streamed references, the limit zone, a rate limited torque step and an active joint
+  damping cap on every joint.
+

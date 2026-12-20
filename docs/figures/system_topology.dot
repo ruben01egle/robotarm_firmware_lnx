@@ -1,0 +1,34 @@
+// render: dot -Tsvg system_topology.dot -o system_topology.svg
+digraph system_topology {
+    graph [rankdir=TB, fontname="Helvetica", fontsize=11, nodesep=0.18, ranksep=0.75, compound=true, newrank=true, bgcolor="white"];
+    node  [shape=box, style="rounded,filled", color="#555555", fontname="Helvetica", fontsize=10, height=0.45];
+    edge  [dir=both, arrowsize=0.6, color="#444444", fontname="Helvetica", fontsize=9];
+
+    subgraph cluster_hl {
+        label=<<b>High-level PC</b> (not real-time, other repository)>; labeljust=l; style="rounded,dashed"; color="#888888"; fontcolor="#555555";
+        node [fillcolor="#e3e8f8"];
+        gui [label="GUI"]; cc [label="control_center\nstate machine"]; mg [label="MoveIt\nmove_group"];
+        ms [label="motion_server\nprograms"]; rviz [label="RViz"];
+    }
+    subgraph cluster_rt {
+        label=<<b>Real-time PC</b> (PREEMPT_RT, this repository)>; labeljust=l; style="rounded,dashed"; color="#888888"; fontcolor="#555555";
+        node [fillcolor="#fde9d6"];
+        mm [label="mode_manager"]; cm [label="controller_manager (500 Hz)\nRuckig, J⁺, RNEA, impedance"];
+        hw [label="moteus_interface\nfriction + ripple compensation"]; dt [label="data_tools\nrecording, sweeps"];
+    }
+    subgraph cluster_drv {
+        label=<<b>Motor drivers</b> (20 kHz)>; labeljust=l; style="rounded,dashed"; color="#888888"; fontcolor="#555555";
+        node [fillcolor="#e2f6e2"];
+        m1 [label="moteus 1"]; m2 [label="moteus 2"]; mdots [label="…"]; m6 [label="moteus 6"]; mot [label="motors, encoders"];
+    }
+
+    { rank=same; gui; cc; mg; ms; rviz; }
+    { rank=same; mm; cm; hw; dt; }
+    { rank=same; m1; m2; mdots; m6; mot; }
+    gui -> cc -> mg -> ms -> rviz [style=invis];
+    mm -> cm -> hw -> dt [style=invis];
+    m1 -> m2 -> mdots -> m6 -> mot [style=invis];
+
+    mg -> cm [ltail=cluster_hl, lhead=cluster_rt, label="  Ethernet, DDS\n  (not deterministic)"];
+    cm -> mdots [ltail=cluster_rt, lhead=cluster_drv, label="  USB → fdcanusb → CAN-FD\n  (cyclic, 2 ms)"];
+}

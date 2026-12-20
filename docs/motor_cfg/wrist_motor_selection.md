@@ -89,7 +89,7 @@ Other options considered:
 
 ## Open points
 
-Done and verified on the arm (see the [motor config README](README.md#axis-56-wrist-mn5008-kv170)): `motor_position.rotor_to_output_ratio 0.166667` for the 1:6 belt, and `servo.max_current_A 25` (≈ 7.9 Nm per actuator after 1:6) instead of the 40 A of the old config. 25 A is above the 15 A first planned here, as a peak; the continuous limit is set by cooling, see [mn5008_testing.md](mn5008_testing.md).
+Done and verified on the arm (see the [motor config README](README.md#wrist-actuator-56)): `motor_position.rotor_to_output_ratio 0.166667` for the 1:6 belt, and `servo.max_current_A 25` (≈ 7.9 Nm per actuator after 1:6) instead of the 40 A of the old config. 25 A is above the 15 A first planned here, as a peak; the continuous limit is set by cooling, see [mn5008_testing.md](mn5008_testing.md).
 
 | Point | Action |
 |---|---|

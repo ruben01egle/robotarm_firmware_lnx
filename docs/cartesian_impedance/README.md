@@ -39,7 +39,7 @@ Conventions used throughout:
 | No upstream | NaN in a reference → hold the activation pose, NaN velocity/acceleration → 0 |
 | Feedforward | `RNEA(q, q̇, q̈_d)`, measured `q̇` for Coriolis, fall back to `q̇_d` if the noise is too much |
 | Damping | on the velocity error `ẋ − ẋ_d`, never on `ẋ` alone. `D(q)` from one damping ratio `ζ`, the same in every mode and pose ([section 8](#8-damping-from-a-damping-ratio)), the damping each joint feels capped per joint ([section 9](#9-capping-the-joint-damping)) |
-| Safety | NaN check, torque rate limit (`torque_rise_time`), torque clamp, later error saturation and joint limit protection |
+| Safety | NaN check, torque rate limit (`torque_rise_time`), torque clamp, joint limit protection, spring norm limits |
 
 ---
 
@@ -321,7 +321,7 @@ Roughly ordered by effort and benefit.
 
 | Extension | What it fixes | Needs | Caveats |
 |---|---|---|---|
-| **friction compensation** | lag and dead band from friction | friction model per joint (Coulomb + viscous), identified on the robot | overcompensation adds energy, keep it below the real friction |
+| ~~friction compensation~~ **done** in `moteus_interface` | lag and dead band from friction | Coulomb + viscous per joint from the URDF `<dynamics>` (identified on the robot), applied per actuator at the reference velocity the controller writes to `friction_velocity` | overcompensation adds energy, keep it below the real friction. Clamped to `friction_max_fraction` of the effort limit |
 | ~~stiffness in the tool frame~~ **done** (`cartesian_stiffness_frame`) | intuitive rotation stiffness ("soft about the tool axis") | `K_base = R₆·K_tool·R₆ᵀ` per cycle (`R₆ = diag(R, R)`), the spring as a matrix product. The damping already handles a non diagonal `K` | switching the frame with an existing error changes the force direction, blend it |
 | ~~stiffness changes at runtime~~ **done** as parameters, open: blending | new `K` (or frame) without deactivating, which restarts the ramp and drops the upstream | a service (stiffnesses, `ζ`, frame, transition time), handed to `update()` through a `RealtimeThreadSafeBox` | `ΔK·e` steps the spring force: blend old to new over the transition time, apply a request as one set, reject in `gc` mode. The damping follows `K` on its own |
 | **momentum observer** | estimate of `F_ext` without a sensor, also usable for collision detection | measured joint torques (`state.tau`), `M`, `C`, `g` | lag (limited bandwidth), friction shows up as phantom forces |
@@ -660,4 +660,5 @@ damping ratio, joint damping cap, stiffness frame and stiffness changes at runti
 
 1. **Joint damping cap:** measure the limits again when the loop delay or the drive filters change, consider moving
    the joint damping into the drives (`kd`)
-2. **Later:** see [future extensions](#future-extensions), next in line is friction compensation
+2. **Later:** see [future extensions](#future-extensions). Friction compensation is done (in `moteus_interface`,
+   from the URDF `<dynamics>`), next in line is a momentum observer

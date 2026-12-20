@@ -5,7 +5,7 @@
   <version>0.0.0</version>
   <description>Tools for working on the real arm: full rate joint state and drive diagnostics recorder</description>
   <maintainer email="ruben01egle@gmail.com">root</maintainer>
-  <license>TODO: License declaration</license>
+  <license>MIT</license>
 
   <exec_depend>rclpy</exec_depend>
   <exec_depend>control_msgs</exec_depend>

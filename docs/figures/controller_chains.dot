@@ -1,0 +1,26 @@
+// render: dot -Tsvg controller_chains.dot -o controller_chains.svg
+digraph controller_chains {
+    graph [rankdir=LR, fontname="Helvetica", fontsize=11, nodesep=0.15, ranksep=0.6, bgcolor="white", newrank=true];
+    node  [shape=box, style="rounded,filled", color="#555555", fontname="Courier", fontsize=10, height=0.36];
+    edge  [arrowsize=0.6, color="#444444", fontname="Helvetica", fontsize=9];
+
+    subgraph cluster_up {
+        label=<<b>Upstream</b>>; color="white"; fontcolor="#666666";
+        node [fillcolor="#fdeee0"];
+        hold [label="hold_controller"]; stream [label="joint_stream_controller"];
+        jog [label="cartesian_jog_controller"]; jtc [label="joint_trajectory_controller"];
+        jogi [label="cartesian_jog_controller_impedance"];
+    }
+    subgraph cluster_down {
+        label=<<b>Downstream</b>>; color="white"; fontcolor="#666666";
+        node [fillcolor="#f9cfa5"];
+        ff [label="ff_controller"]; imp [label="cartesian_impedance_\ncontroller"]; gc [label="gc_controller"];
+    }
+    hw [label="moteus_\ninterface", fillcolor="#e2f6e2", height=2.6];
+
+    hold -> ff; stream -> ff; jog -> ff; jtc -> ff;
+    jogi -> imp;
+    ff -> hw [label="PVC"]; imp -> hw [label="TC"]; gc -> hw [label="TC"];
+    { rank=same; hold; stream; jog; jtc; jogi; }
+    { rank=same; ff; imp; gc; }
+}

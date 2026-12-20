@@ -19,7 +19,7 @@ setup(
     maintainer='root',
     maintainer_email='ruben01egle@gmail.com',
     description='Tools for working on the real arm',
-    license='TODO: License declaration',
+    license='MIT',
     entry_points={
         'console_scripts': [
             'record = robotarm_tools.recorder:main',
