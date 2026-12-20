@@ -11,9 +11,15 @@ remaining managed controllers are deactivated, which is STOPPED: the drives hold
 
 EMERGENCY_OFF finalizes the hardware (the drives are powered off) and is never rejected because of
 a running switch, it aborts it. Afterwards every request is rejected, only a restart recovers.
+
+STOPPED ranks second: a running switch is aborted at its next step and the stop waits for it
+instead of being rejected, other requests are rejected while a stop is pending. Only a controller
+manager call already in flight completes first. A stop from LIMP leaves the drives limp, and the
+stop reports success only if the arm ends STOPPED or LIMP.
 """
 
 import threading
+import time
 
 from builtin_interfaces.msg import Duration
 from controller_manager_msgs.srv import ListControllers
@@ -82,6 +88,10 @@ class ModeManager(Node):
         self._switch_lock = threading.Lock()
         self._poll_lock = threading.Lock()
         self._emergency = False
+        self._stops_lock = threading.Lock()
+        self._stops = 0
+        # the step in flight and the refresh of the aborted request (poll cleanup: up to 5 calls)
+        self._stop_wait = 5 * self._timeout
 
         self._mode = RobotarmMode.UNKNOWN
         self._available = tuple(available_modes(None, set()))
@@ -104,11 +114,38 @@ class ModeManager(Node):
             return await self._emergency_off(response)
         if self._emergency:
             return self._reject(response, 'emergency off, restart the firmware')
+        if target == RobotarmMode.STOPPED:
+            return await self._stop(response)
+        if self._stops:
+            return self._reject(response, 'stop in progress')
         if not self._switch_lock.acquire(blocking=False):
             return self._reject(response, 'another mode switch is in progress')
+        return await self._run_locked(response, target, self._transition(target))
+
+    async def _stop(self, response):
+        with self._stops_lock:
+            self._stops += 1
+        try:
+            if not await self._acquire_switch_lock(self._stop_wait):
+                if self._emergency:
+                    return self._reject(response, 'aborted by emergency off')
+                self.get_logger().error('stop failed: running switch did not end')
+                return self._reject(response, 'running switch did not end')
+            await self._run_locked(response, RobotarmMode.STOPPED, self._stop_controllers())
+            if response.success and self._mode not in (RobotarmMode.STOPPED, RobotarmMode.LIMP):
+                self.get_logger().error(f'stop failed: mode is {mode_name(self._mode)}')
+                response.success = False
+                response.message = f'mode is {mode_name(self._mode)} after the stop'
+            return response
+        finally:
+            with self._stops_lock:
+                self._stops -= 1
+
+    async def _run_locked(self, response, target, step):
+        """Run step under the already acquired switch lock, releases it."""
         self._publish(switching=True)
         try:
-            await self._transition(target)
+            await step
             response.success = True
             response.message = ''
         except ModeError as e:
@@ -121,6 +158,14 @@ class ModeManager(Node):
             self._publish(switching=False)
             self._switch_lock.release()
         return response
+
+    async def _acquire_switch_lock(self, timeout):
+        deadline = time.monotonic() + timeout
+        while not self._switch_lock.acquire(blocking=False):
+            if self._emergency or time.monotonic() > deadline:
+                return False
+            await self._sleep(0.01)
+        return True
 
     async def _on_poll(self):
         if not self._poll_lock.acquire(blocking=False):
@@ -158,7 +203,7 @@ class ModeManager(Node):
 
     async def _transition(self, target):
         hardware_state, active, loaded = await self._read_state()
-        self._check_emergency()
+        self._check_abort()
         if target not in available_modes(hardware_state, loaded):
             if target not in MODES:
                 raise ModeError(f'{mode_name(target)} can not be requested')
@@ -172,18 +217,20 @@ class ModeManager(Node):
 
         if plan.ff_ramp_start is not None:
             await self._set_ff_ramp_start(plan.ff_ramp_start)
+            self._check_abort()
         if plan.activate_hardware:
             await self._set_hardware_state(State.PRIMARY_STATE_ACTIVE, 'active')
-            self._check_emergency()
+            self._check_abort()
         try:
             await self._switch_controllers(plan.activate, plan.deactivate)
-            self._check_emergency()
         except ModeError:
             # back to limp, as before the request: active hardware without controllers would
             # hold without feedforward and load the drive integrators
             if plan.activate_hardware and not self._emergency:
                 await self._set_hardware_state(State.PRIMARY_STATE_INACTIVE, 'inactive')
             raise
+        # after a done switch: a stop takes the new mode from here
+        self._check_abort()
         if plan.deactivate_hardware:
             await self._set_hardware_state(State.PRIMARY_STATE_INACTIVE, 'inactive')
 
@@ -211,9 +258,34 @@ class ModeManager(Node):
         response.mode.mode = self._mode
         return response
 
-    def _check_emergency(self):
+    def _check_abort(self):
         if self._emergency:
             raise ModeError('aborted by emergency off')
+        if self._stops:
+            raise ModeError('aborted by stop')
+
+    async def _stop_controllers(self):
+        # best effort: a controller that already stopped on its own must not fail the stop
+        for attempt in range(2):
+            hardware_state, active, _loaded = await self._read_state()
+            if self._emergency:
+                raise ModeError('aborted by emergency off')
+            if hardware_state == 'inactive':
+                return
+            if hardware_state != 'active':
+                raise ModeError(f'hardware component is {hardware_state}')
+            plan = plan_switch(hardware_state, active, RobotarmMode.STOPPED)
+            if not plan.deactivate:
+                return
+            self.get_logger().info(f'stop: deactivate {plan.deactivate}')
+            try:
+                await self._switch_controllers(
+                    [], plan.deactivate, SwitchController.Request.BEST_EFFORT)
+                return
+            except ModeError as e:
+                if attempt:
+                    raise
+                self.get_logger().warn(f'stop: {e}, retrying')
 
     async def _clear_fault(self, hardware_state, active, _loaded):
         plan = plan_switch(hardware_state, active, RobotarmMode.STOPPED)
@@ -310,6 +382,20 @@ class ModeManager(Node):
         res = await self._call(self._ff_parameters, req)
         if not res.results or not res.results[0].successful:
             raise ModeError(f'{FF} ramp_start {ramp_start} not set')
+
+    async def _sleep(self, seconds):
+        done = Future(executor=self.executor)
+
+        def on_timer():
+            if not done.done():
+                done.set_result(None)
+
+        timer = self.create_timer(seconds, on_timer, callback_group=self._cb)
+        try:
+            await done
+        finally:
+            timer.cancel()
+            self.destroy_timer(timer)
 
     async def _call(self, client, request):
         if not client.service_is_ready():
