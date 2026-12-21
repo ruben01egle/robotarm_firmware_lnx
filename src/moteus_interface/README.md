@@ -223,7 +223,7 @@ With a standard moteus homing setup, remove this step.
 
 ## Transport
 
-`TransportUSB` is a from-scratch replacement for the stock moteus transport, only for the official fdcanusb. It uses the moteus library only for building and parsing frames.
+`TransportUSB` is this package's own real-time transport for the official fdcanusb. Its design and parts of its code, such as the fdcanusb line protocol and CAN frame encoding and parsing, are based on the moteus fdcanusb transport (around `cpp/v1.0.0`). The moteus library itself is used only for building and parsing frames.
 
 | | Stock moteus transport | `TransportUSB` |
 |---|---|---|
@@ -245,4 +245,4 @@ The wire format (`can send ...` / `rcv ...`, `0x50` DLC padding) is unchanged. T
 
 ## License
 
-MIT, see [LICENSE](../../LICENSE). Uses the [mjbots/moteus](https://github.com/mjbots/moteus) C++ library (Apache-2.0, © mjbots Robotic Systems, LLC) for frame construction and parsing; the transport is an independent rewrite. Not affiliated with or endorsed by mjbots.
+MIT, see [LICENSE](../../LICENSE). Uses the [mjbots/moteus](https://github.com/mjbots/moteus) C++ library (Apache-2.0, © mjbots Robotic Systems, LLC) for frame construction and parsing; `TransportUSB` reuses ideas and parts of the code of its fdcanusb transport. Not affiliated with or endorsed by mjbots.
